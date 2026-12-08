@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+mcp-settings.json
+.fast-desktop-token
+recipes.json
