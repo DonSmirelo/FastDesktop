@@ -2,19 +2,18 @@
 
 [По-русски](README.md)
 
-**FastDesktop** is a local MCP plugin that connects any Model Context Protocol (stdio) chat client to your Windows desktop.
+**FastDesktop** is a Windows desktop control plugin that works **with any AI model or chat client** supporting local MCP (stdio)—cloud or local, whichever model and app you prefer. The plugin itself needs no account, subscription, API key, or cloud backend.
 
-It works in two modes: **guide you on the live screen** with click-through highlights and callouts, or **act on your desktop directly**—fast, verified, and without wasting turns on blind screenshots. FastDesktop itself needs no account, cloud backend, API key, or subscription; you bring your own MCP client and model.
+Connect it once, and your AI assistant can either **show you right on your live screen** where to click and what to fill in, or **perform actions in your apps directly**—fast and verified.
 
-### Key capabilities
+### What it can do
 
-- **Windows UI Automation first.** In standard Windows apps, browsers, and editors, FastDesktop inspects the live accessibility tree by control name and properties instead of guessing coordinates from images.
-- **Smart fallback for canvases, 3D tools, and games.** When an app does not expose UI controls (GPU/DirectX/OpenGL/canvas viewports), it automatically falls back to a marked screenshot with a coordinate grid, 1:1 region zoom, and local Windows OCR.
-- **Interactive on-screen guidance.** Teaching mode draws a click-through ring around the target control and a callout bubble with a pointer that dodges your cursor and follows the window.
-- **Atomic action batches with verification.** Combine typing, clicks, waits for window/UI state, `skip_if` guards, and post-action inspection in a single tool call.
-- **Background window access.** Where an application supports it, FastDesktop can capture or click an inactive window without stealing focus or moving your physical mouse.
-- **Reusable recipes.** Save a successful multi-step sequence under a name and replay it in seconds.
-- **Safety and local control.** Physical `Esc` pauses input immediately, password fields are redacted before any screenshot is returned, and the helper listens only on `127.0.0.1` with token + HMAC verification.
+- **Guide you on the live screen.** Draws a click-through highlight ring around the right button or field plus a callout with a pointer that dodges your cursor and follows the window.
+- **Act in apps and verify results.** Finds buttons and inputs, types text, clicks, waits for window or UI changes, and checks that the action actually succeeded—all in a single step instead of dozens of slow screenshots.
+- **Handle both standard apps and 3D / canvases / games.** In normal Windows apps and browsers, it reads native UI Automation controls directly for speed and accuracy. For canvas, GPU/DirectX/OpenGL tools, and games, it automatically switches to a grid-marked screenshot, 1:1 region zoom, and local Windows OCR.
+- **Work in the background without stealing your mouse.** Where an app supports it, FastDesktop can inspect or click another window without switching focus or moving your physical cursor.
+- **Save routines as reusable recipes.** Turn a successful sequence of steps into a named recipe and replay it in seconds with zero extra model turns.
+- **Stay strictly under your control.** Pressing physical `Esc` pauses input immediately, password fields are redacted before any image leaves the helper, and everything runs locally on `127.0.0.1`.
 
 ### Architecture
 
