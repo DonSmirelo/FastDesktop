@@ -2,9 +2,9 @@
 
 [По-русски](README.md)
 
-**FastDesktop** is a Windows desktop control plugin that works **with any AI model or chat client** supporting local MCP (stdio)—cloud or local, whichever model and app you prefer. The plugin itself needs no account, subscription, API key, or cloud backend.
+**FastDesktop** is a fast, local **Computer Use** replacement for Windows that works **with any AI model or chat client** supporting MCP (stdio)—cloud or local, whichever model and app you prefer. The plugin itself needs no account, subscription, API key, or cloud backend.
 
-Connect it once, and your AI assistant can either **show you right on your live screen** where to click and what to fill in, or **perform actions in your apps directly**—fast and verified.
+Instead of relying on slow, provider-locked screenshot loops, FastDesktop reads native Windows UI controls first, batches multi-step actions into a single call, can **guide you with on-screen callouts over live apps**, or **act directly** and verify the result.
 
 ### What it can do
 
