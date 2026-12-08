@@ -23,15 +23,21 @@ from typing import Any
 import urllib3
 from fastmcp import FastMCP
 from fastmcp.utilities.types import Image as McpImage
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from desktop_guidance import TOOL_HINT, Operator, app_guide, guide_language, startup_instructions
 
 HERE = pathlib.Path(__file__).resolve().parent
-from runtime_paths import HTTP_PORT, ORIGIN, TOKEN_PATH, VERSION
+from runtime_paths import HTTP_PORT, ORIGIN, TOKEN_PATH, VERSION, current_session_id
+import telegram_ops  # noqa: E402
 
 DAEMON_URL = "http://" + ORIGIN
 PYTHONW = pathlib.Path(sys.executable).with_name("pythonw.exe")
+_SESSION_ID = current_session_id()
+_MUTATING_PATHS = frozenset({
+    "/batch", "/system_run", "/folder_open", "/recipe", "/guide",
+    "/hud", "/preview", "/quiet_window", "/clipboard", "/resume", "/shutdown",
+})
 
 
 def _read_token() -> str:
@@ -59,7 +65,7 @@ def _reset_ka_conn_locked() -> None:
     _KA_VERIFIED_SOCK = None
 
 
-def _ka_verify_on_conn_locked(conn: http.client.HTTPConnection) -> bool:
+def _ka_verify_on_conn_locked(conn: http.client.HTTPConnection, *, allow_any_version: bool = False) -> bool:
     """Authenticate THIS exact TCP socket via HMAC challenge-response BEFORE sending X-FastDesktop-Token."""
     global _KA_VERIFIED_SOCK
     if conn.sock is not None and conn.sock is _KA_VERIFIED_SOCK:
@@ -82,7 +88,7 @@ def _ka_verify_on_conn_locked(conn: http.client.HTTPConnection) -> bool:
     if resp.status != 200:
         return False
     data = json.loads(raw.decode("utf-8"))
-    if not _verify_health_identity(data, challenge):
+    if not _verify_health_identity(data, challenge, allow_any_version=allow_any_version):
         return False
     if conn.sock is None:
         return False
@@ -115,12 +121,18 @@ def _daemon_health(challenge: str | None = None) -> dict[str, Any] | None:
         return None
 
 
-def _verify_health_identity(data: dict[str, Any] | None, challenge: str) -> bool:
-    """Verify via HMAC challenge-response that the loopback peer is genuinely our FastDesktop daemon."""
+def _verify_health_identity(data: dict[str, Any] | None, challenge: str, *, allow_any_version: bool = False) -> bool:
+    """Verify via HMAC challenge-response that the loopback peer is genuinely our FastDesktop daemon in this session."""
     if not data or not data.get("ok"):
         return False
-    if data.get("version") != VERSION:
+    if not allow_any_version and data.get("version") != VERSION:
         return False
+    if "session_id" in data and _SESSION_ID >= 0:
+        try:
+            if int(data["session_id"]) != _SESSION_ID:
+                return False
+        except (TypeError, ValueError):
+            return False
     tok = _read_token()
     if not tok:
         return False
@@ -128,18 +140,20 @@ def _verify_health_identity(data: dict[str, Any] | None, challenge: str) -> bool
     if not got_mac:
         return False
     ver = str(data.get("version") or "")
-    exp_mac = hmac.new(
-        tok.encode("utf-8"),
-        f"fast-desktop:{ver}:{challenge}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    if "session_id" in data:
+        msg = f"fast-desktop:{ver}:{int(data['session_id'])}:{challenge}"
+    else:
+        if not allow_any_version:
+            return False
+        msg = f"fast-desktop:{ver}:{challenge}"
+    exp_mac = hmac.new(tok.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(got_mac, exp_mac)
 
 
-def _daemon_alive() -> bool:
+def _daemon_alive(*, allow_any_version: bool = False) -> bool:
     challenge = secrets.token_hex(16)
     data = _daemon_health(challenge)
-    return _verify_health_identity(data, challenge)
+    return _verify_health_identity(data, challenge, allow_any_version=allow_any_version)
 
 
 def _ensure_daemon() -> bool:
@@ -191,20 +205,28 @@ def _ensure_daemon() -> bool:
             k32.CloseHandle(h_mtx)
 
 
-def _daemon_req(path: str, payload: dict[str, Any] | None = None, timeout: float = 35.0, *, operator: Operator | None = None) -> dict[str, Any]:
+def _daemon_req(
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 35.0,
+    *,
+    operator: Operator | None = None,
+    allow_any_version: bool = False,
+) -> dict[str, Any]:
     global _KA_CONN
     tok = _read_token()
     if not tok:
-        return {"ok": False, "error": "FastDesktop daemon token missing on disk"}
-    headers = {"X-FastDesktop-Token": tok, "Host": ORIGIN, "Connection": "keep-alive"}
+        _ensure_daemon()
+        tok = _read_token()
+        if not tok:
+            return {"ok": False, "error": "FastDesktop daemon token missing on disk"}
     method = "GET" if payload is None else "POST"
     body: bytes | None = None
     if payload is not None:
         if operator:
             payload = {**payload, "operator": operator}
-        headers["Content-Type"] = "application/json; charset=utf-8"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    mutating = payload is not None
+    mutating = path in _MUTATING_PATHS and not (path == "/quiet_window" and isinstance(payload, dict) and payload.get("op") == "screenshot")
 
     # Fast path: reuse HMAC-verified HTTP/1.1 keep-alive TCP socket (0 extra /health round-trips!)
     with _KA_LOCK:
@@ -216,24 +238,31 @@ def _daemon_req(path: str, payload: dict[str, Any] | None = None, timeout: float
                 if _KA_CONN is None or _KA_CONN.sock is None:
                     _reset_ka_conn_locked()
                     _KA_CONN = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=1.5)
-                    if not _ka_verify_on_conn_locked(_KA_CONN):
+                    if not _ka_verify_on_conn_locked(_KA_CONN, allow_any_version=allow_any_version):
                         _reset_ka_conn_locked()
-                        if attempt == 0 and _ensure_daemon():
+                        if attempt == 0 and not allow_any_version and _ensure_daemon():
                             continue
                         return {"ok": False, "error": f"FastDesktop daemon v{VERSION} is unavailable, unverified, outdated, or busy mid-lease"}
                 elif _KA_CONN.sock is not _KA_VERIFIED_SOCK:
-                    if not _ka_verify_on_conn_locked(_KA_CONN):
+                    if not _ka_verify_on_conn_locked(_KA_CONN, allow_any_version=allow_any_version):
                         _reset_ka_conn_locked()
-                        if attempt == 0 and _ensure_daemon():
+                        if attempt == 0 and not allow_any_version and _ensure_daemon():
                             continue
                         return {"ok": False, "error": "FastDesktop daemon identity verification failed"}
                 if _KA_CONN.sock is None or _KA_CONN.sock is not _KA_VERIFIED_SOCK:
                     _reset_ka_conn_locked()
-                    if attempt == 0 and _ensure_daemon():
+                    if attempt == 0 and not allow_any_version and _ensure_daemon():
                         continue
                     return {"ok": False, "error": "FastDesktop daemon socket lost verification before request"}
-                _KA_CONN.timeout = timeout
-                _KA_CONN.sock.settimeout(timeout)
+                tok = _read_token()
+                if not tok:
+                    return {"ok": False, "error": "FastDesktop daemon token missing on disk"}
+                headers = {"X-FastDesktop-Token": tok, "Host": ORIGIN, "Connection": "keep-alive"}
+                if body is not None:
+                    headers["Content-Type"] = "application/json; charset=utf-8"
+                eff_timeout = max(0.5, float(timeout))
+                _KA_CONN.timeout = eff_timeout
+                _KA_CONN.sock.settimeout(eff_timeout)
                 sent_request = True
                 _KA_CONN.request(method, path, body=body, headers=headers)
                 r = _KA_CONN.getresponse()
@@ -279,11 +308,30 @@ mcp = FastMCP("fast-desktop", instructions=startup_instructions())
 
 _RO_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _MUT_LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_MUT_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+_MUT_OPEN = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+
+
+def _error_result(res: dict[str, Any], shot_obj: dict[str, Any] | None = None) -> CallToolResult:
+    """Wrap failed daemon replies (including HTTP 423 Esc pause) as MCP isError=True while preserving full JSON and optional frame."""
+    content: list[Any] = [TextContent(type="text", text=json.dumps(res, ensure_ascii=False))]
+    if isinstance(shot_obj, dict) and shot_obj.get("jpeg_b64"):
+        if shot_obj.get("meta") is not None:
+            content.append(TextContent(type="text", text=f"meta: {shot_obj.get('meta')}"))
+        content.append(ImageContent(type="image", data=str(shot_obj["jpeg_b64"]), mimeType="image/jpeg"))
+    return CallToolResult(content=content, isError=True)
+
+
+def _dict_or_error(res: dict[str, Any]) -> dict[str, Any] | CallToolResult:
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res)
+    return res
+
 
 mcp.tool(app_guide, annotations=_RO_LOCAL, description=app_guide.__doc__ + " " + TOOL_HINT)
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
+@mcp.tool(output_schema=None, annotations=_MUT_DESTRUCTIVE)
 def system_run(
     steps: list[dict[str, Any]] | None = None,
     preset: str | None = None,
@@ -291,9 +339,9 @@ def system_run(
     stop_on_error: bool = True,
     idempotency_key: str | None = None,
     operator: Operator | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | CallToolResult:
     """Run configured application steps, or inspect a plan with dry_run=True."""
-    return _daemon_req(
+    return _dict_or_error(_daemon_req(
         "/system_run",
         {
             "steps": steps,
@@ -302,32 +350,32 @@ def system_run(
             "stop_on_error": stop_on_error,
             "idempotency_key": idempotency_key,
         },
-        timeout=60.0,
+        timeout=105.0,
         operator=operator,
-    )
+    ))
 
 
 # ==============================================================================
 # Universal System Verbs (v6.1)
 # ==============================================================================
-@mcp.tool(annotations=_RO_LOCAL)
+@mcp.tool(output_schema=None, annotations=_RO_LOCAL)
 def desktop_find(
     query: str,
     roots: list[str] | None = None,
     kind: str = "any",
     limit: int = 30,
-) -> dict[str, Any]:
-    """Fast local file/folder search across workspace/Desktop/Downloads without stealing window focus or opening Explorer."""
-    return _daemon_req("/desktop_find", {"query": query, "roots": roots, "kind": kind, "limit": limit}, timeout=12.0)
+) -> dict[str, Any] | CallToolResult:
+    """Fast local file/folder search across Desktop/Downloads (or custom roots) without stealing window focus or opening Explorer."""
+    return _dict_or_error(_daemon_req("/desktop_find", {"query": query, "roots": roots, "kind": kind, "limit": limit}, timeout=12.0))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def folder_open(path: str, select: bool = False) -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
+def folder_open(path: str, select: bool = False) -> dict[str, Any] | CallToolResult:
     """Open a local folder (or reveal a file with select=True) in Windows Explorer ONLY on explicit user request."""
-    return _daemon_req("/folder_open", {"path": path, "select": select}, timeout=8.0)
+    return _dict_or_error(_daemon_req("/folder_open", {"path": path, "select": select}, timeout=8.0))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
+@mcp.tool(output_schema=None, annotations=_MUT_DESTRUCTIVE)
 def recipe(
     mode: str = "list",
     op: str | None = None,
@@ -340,7 +388,7 @@ def recipe(
     dry_run: bool = False,
     inspect_after: bool | dict[str, Any] = True,
     operator: Operator | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | list[Any] | CallToolResult:
     """Replayable routines with ZERO model turns (v7.4).
 
     After a multi-step UI task succeeded once, call recipe(mode="save", name="...", from_last=N) to compile the last N
@@ -362,13 +410,22 @@ def recipe(
     }
     if batches is not None:
         body["batches"] = batches
-    return _daemon_req("/recipe", body, timeout=600.0, operator=operator)
+    res = _daemon_req("/recipe", body, timeout=600.0, operator=operator)
+    shot_obj = res.pop("screenshot", None) if isinstance(res, dict) else None
+    if isinstance(shot_obj, dict) and shot_obj.get("error") and isinstance(res, dict):
+        res["screenshot_error"] = shot_obj["error"]
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res, shot_obj)
+    if isinstance(shot_obj, dict) and shot_obj.get("jpeg_b64"):
+        jpg = base64.b64decode(shot_obj["jpeg_b64"])
+        return [json.dumps(res, ensure_ascii=False), f"meta: {shot_obj.get('meta')}", McpImage(data=jpg, format="jpeg")]
+    return res
 
 
 # ==============================================================================
 # Desktop Control & HUD Tools
 # ==============================================================================
-@mcp.tool(annotations=_MUT_LOCAL)
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
 def guide(
     mode: str = "show",
     op: str | None = None,
@@ -395,7 +452,7 @@ def guide(
     id: str | None = None,
     language: str = "auto",
     exact_name: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, Any] | CallToolResult:
     """Highlight a UI target on screen with a high-contrast pulsing ring and translucent speech-bubble callout.
 
     Use language="en" or "ru" to match the person; write text in their language.
@@ -440,73 +497,163 @@ def guide(
     ):
         if v is not None:
             body[k] = v
-    return _daemon_req("/guide", body, timeout=20.0)
+    return _dict_or_error(_daemon_req("/guide", body, timeout=20.0))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def hud_status(phase: str = "tool", text: str = "", focus_goal: str | None = None, hold_sec: float = 45.0, operator: Operator | None = None) -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
+def hud_status(phase: str = "tool", text: str = "", focus_goal: str | None = None, hold_sec: float = 45.0, operator: Operator | None = None) -> dict[str, Any] | CallToolResult:
     """Update the bottom-left status panel with the current step and elapsed time."""
-    return _daemon_req("/hud", {"phase": phase, "text": text, "focus_goal": focus_goal, "hold_sec": hold_sec}, operator=operator)
+    return _dict_or_error(_daemon_req("/hud", {"phase": phase, "text": text, "focus_goal": focus_goal, "hold_sec": hold_sec}, operator=operator))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def preview_glow(sec: float = 3.5, shield: bool = True, display: int | None = None) -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
+def preview_glow(sec: float = 3.5, shield: bool = True, display: int | None = None) -> dict[str, Any] | CallToolResult:
     """Preview the full translucent glow border, HUD, phantom cursor, and mouse shield (press Esc to abort)."""
-    return _daemon_req("/preview", {"sec": sec, "shield": shield, "display": display}, timeout=sec + 5.0)
+    eff_sec = max(0.1, min(float(sec), 15.0))
+    return _dict_or_error(_daemon_req("/preview", {"sec": sec, "shield": shield, "display": display}, timeout=eff_sec + 5.0))
 
 
-@mcp.tool(annotations=_RO_LOCAL)
-def displays() -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_RO_LOCAL)
+def displays() -> dict[str, Any] | CallToolResult:
     """List active monitors and all top-level windows (including minimized, with HWND, PID, and process name)."""
-    return _daemon_req("/displays", None, timeout=5.0)
+    return _dict_or_error(_daemon_req("/displays", None, timeout=5.0))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def quiet_window(title: str, op: str = "screenshot", x: int = 0, y: int = 0, button: str = "left", max_width: int = 960, inline: bool = False, hwnd: int | None = None, match_mode: str = "substring", operator: Operator | None = None) -> list[Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_DESTRUCTIVE)
+def quiet_window(title: str | None = None, op: str = "screenshot", x: int = 0, y: int = 0, button: str = "left", max_width: int = 960, inline: bool = False, hwnd: int | None = None, match_mode: str = "substring", operator: Operator | None = None) -> list[Any] | CallToolResult:
     """Capture or click a window WITHOUT taking over the screen or moving the user's physical mouse."""
-    res = _daemon_req("/quiet_window", {"title": title, "hwnd": hwnd, "match_mode": match_mode, "op": op, "x": x, "y": y, "button": button, "max_width": max_width, "inline": inline}, operator=operator)
+    res = _daemon_req("/quiet_window", {"title": title or "", "hwnd": hwnd, "match_mode": match_mode, "op": op, "x": x, "y": y, "button": button, "max_width": max_width, "inline": inline}, operator=operator)
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res)
     if op == "screenshot" and res.get("ok") and res.get("jpeg_b64"):
         jpg = base64.b64decode(res.pop("jpeg_b64"))
         return [f"meta: {res.get('meta')}", McpImage(data=jpg, format="jpeg")]
     return [json.dumps(res, ensure_ascii=False)]
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def focus_window(title: str, hwnd: int | None = None, match_mode: str = "substring", operator: Operator | None = None) -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
+def focus_window(title: str | None = None, hwnd: int | None = None, match_mode: str = "substring", operator: Operator | None = None) -> dict[str, Any] | CallToolResult:
     """Bring window matching `title` (or exact `hwnd`) to foreground, restoring it if minimized."""
-    desc = f"Focus window {title}" if guide_language() == "en" else f"Фокус окна {title}"
-    return _daemon_req("/batch", {"actions": [{"op": "focus", "title": title, "hwnd": hwnd, "match_mode": match_mode}], "shield": False, "min_glow_sec": 0.0, "description": desc}, operator=operator)
+    label = title or (f"hwnd={hwnd}" if hwnd is not None else "")
+    desc = f"Focus window {label}" if guide_language() == "en" else f"Фокус окна {label}"
+    act: dict[str, Any] = {"op": "focus", "match_mode": match_mode}
+    if title is not None:
+        act["title"] = title
+    if hwnd is not None:
+        act["hwnd"] = hwnd
+    return _dict_or_error(_daemon_req("/batch", {"actions": [act], "shield": False, "min_glow_sec": 0.0, "description": desc}, operator=operator))
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def clipboard(mode: str = "info", text: str | None = None) -> dict[str, Any]:
-    """Inspect or modify Windows clipboard ('info', 'get', 'set') via the interactive daemon."""
-    return _daemon_req("/clipboard", {"mode": mode, "text": text})
+@mcp.tool(output_schema=None, annotations=_MUT_DESTRUCTIVE)
+def clipboard(mode: str = "info", text: str | None = None, paths: list[str] | None = None) -> dict[str, Any] | CallToolResult:
+    """Inspect or modify Windows clipboard ('info', 'get', 'set', 'set_files') via the interactive daemon.
+
+    Use mode='set_files' with `paths=[...]` to place 1..10 local files as CF_HDROP for instant Ctrl+V attachment.
+    """
+    return _dict_or_error(_daemon_req("/clipboard", {"mode": mode, "text": text, "paths": paths}))
 
 
-@mcp.tool(annotations=_RO_LOCAL)
-def screenshot(display: int | None = None, region: tuple[int, int, int, int] | None = None, max_width: int | None = 860, quality: int = 58, inline: bool = True) -> list[Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_OPEN)
+def telegram(
+    op: str = "status",
+    target: str | None = None,
+    targets: list[str] | None = None,
+    query: str | None = None,
+    scope: str = "global",
+    expect_chat: str | None = None,
+    text: str | None = None,
+    files: list[str] | None = None,
+    caption: str | None = None,
+    confirm_send: bool = False,
+    open_info: bool = False,
+    delay_sec: float = 3.0,
+    checkpoint_path: str | None = None,
+    skip_done: bool = True,
+    scroll_dy: int = 0,
+    snapshot_id: str | None = None,
+    pixel: list[int] | None = None,
+    grid_cell: str | None = None,
+    copy_mode: str = "text",
+    download_method: str = "context",
+    wait_sec: float = 15.0,
+    limit: int = 10,
+    select_first: bool = True,
+    include_screenshot: bool = True,
+    operator: Operator | None = None,
+) -> list[Any] | CallToolResult:
+    """API-free Telegram Desktop 7.x automation (read, search, inspect accounts, download, draft-first post/send).
+
+    Operations (`op`):
+    - `status`: read-only check of Telegram window, current chat title, and recent files in Downloads/Telegram Desktop.
+    - `open`: jump to `target` ('saved', '@username', 'https://t.me/...', 'tg://...', or chat name search).
+    - `inspect_account`: read-only check of one `target` or a batch `targets` (up to 50, paced with delay_sec>=1.5 + jitter, checkpoint_path resume, auto-stop on FloodWait/Esc). Parses existence, account type (user/bot/channel/group/deleted), online/last-seen bucket, `is_alive`, and optional Info bio (`open_info=True`).
+    - `search`: search `query` with `scope='global'` (chats/global) or `scope='chat'` (inside current/target chat via Ctrl+F), returning OCR + screenshot.
+    - `read`: read current/target chat via OCR + grid screenshot (optional `scroll_dy`), or copy exact message text/link with `snapshot_id` + `pixel`/`grid_cell` (`copy_mode='text'|'link'`).
+    - `download`: trigger download at `snapshot_id` + `pixel`/`grid_cell` (`download_method='context'|'click'`) and wait for the completed file in Downloads/Telegram Desktop.
+    - `draft`: safe default — verifies `expect_chat` against Telegram's live window title, attaches `files` via CF_HDROP + Ctrl+V and/or pastes `text`/`caption`, NEVER presses Send, returns verification screenshot.
+    - `send`: requires `expect_chat` match AND `confirm_send=True` (unless Saved Messages). Only pass `confirm_send=True` after explicit user approval.
+    """
+    res, jpg_bytes = telegram_ops.run_telegram_op(
+        _daemon_req,
+        op=op,
+        target=target,
+        targets=targets,
+        query=query,
+        scope=scope,
+        expect_chat=expect_chat,
+        text=text,
+        files=files,
+        caption=caption,
+        confirm_send=confirm_send,
+        open_info=open_info,
+        delay_sec=delay_sec,
+        checkpoint_path=checkpoint_path,
+        skip_done=skip_done,
+        scroll_dy=scroll_dy,
+        snapshot_id=snapshot_id,
+        pixel=pixel,
+        grid_cell=grid_cell,
+        copy_mode=copy_mode,
+        download_method=download_method,
+        wait_sec=wait_sec,
+        limit=limit,
+        select_first=select_first,
+        include_screenshot=include_screenshot,
+        operator=operator,
+    )
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res)
+    out: list[Any] = [json.dumps(res, ensure_ascii=False)]
+    if jpg_bytes:
+        out.append(McpImage(data=jpg_bytes, format="jpeg"))
+    return out
+
+
+@mcp.tool(output_schema=None, annotations=_RO_LOCAL)
+def screenshot(display: int | None = None, region: tuple[int, int, int, int] | None = None, max_width: int | None = 860, quality: int = 58, inline: bool = True) -> list[Any] | CallToolResult:
     """Fast JPEG screenshot via interactive daemon.
 
-    Default `inline=True` auto-fits <=9.4 KB so MCP clients render the image inline in the same turn (0 extra read_file calls).
-    Pass `inline=False` for a full-resolution JPEG saved to file.
+    Default `inline=True` auto-fits <=9.4 KB so MCP clients render the image inline quickly in the same turn.
+    Pass `inline=False` to disable the 9.4 KB size cap (still returned inline as an image; pass `max_width=None` for native width).
     """
     reg_list = list(region) if region is not None else None
     res = _daemon_req("/screenshot", {"display": display, "region": reg_list, "max_width": max_width, "quality": quality, "inline": inline})
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res)
     if res.get("ok") and res.get("jpeg_b64"):
         jpg = base64.b64decode(res.pop("jpeg_b64"))
         return [f"meta: {res.get('meta')}", McpImage(data=jpg, format="jpeg")]
     return [json.dumps(res, ensure_ascii=False)]
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
-def resume_control(pause_id: str) -> dict[str, Any]:
+@mcp.tool(output_schema=None, annotations=_MUT_LOCAL)
+def resume_control(pause_id: str) -> dict[str, Any] | CallToolResult:
     """Resume screen control AFTER user pressed physical Esc (HTTP 423 PAUSED_BY_USER_ESC).
 
     ONLY call this after stopping, asking the user whether to continue/adjust/cancel, and receiving explicit user confirmation.
     Pass the exact `pause_id` returned by the 423 pause response.
     """
-    return _daemon_req("/resume", {"pause_id": pause_id}, timeout=5.0)
+    return _dict_or_error(_daemon_req("/resume", {"pause_id": pause_id}, timeout=5.0))
 
 
 @mcp.tool(output_schema=None, annotations=_RO_LOCAL)
@@ -568,13 +715,15 @@ def ui_inspect(
         "zoom_cell": zoom_cell,
         "zoom_region": zoom_region,
     }, timeout=25.0, operator=operator)
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res)
     if res.get("ok") and res.get("jpeg_b64"):
         jpg = base64.b64decode(res.pop("jpeg_b64"))
         return [json.dumps(res, ensure_ascii=False), McpImage(data=jpg, format="jpeg")]
     return json.dumps(res, ensure_ascii=False)
 
 
-@mcp.tool(annotations=_MUT_LOCAL)
+@mcp.tool(output_schema=None, annotations=_MUT_OPEN)
 def batch(
     actions: list[dict[str, Any]],
     description: str = "",
@@ -652,10 +801,12 @@ def batch(
         req_body["screenshot_inline"] = screenshot_inline
     res = _daemon_req("/batch", req_body, timeout=90.0, operator=operator)
     if res.get("ok") and check_clipboard:
-        res["clipboard"] = clipboard("info")
+        res["clipboard"] = _daemon_req("/clipboard", {"mode": "info"})
     shot_obj = res.pop("screenshot", None) if isinstance(res, dict) else None
     if isinstance(shot_obj, dict) and shot_obj.get("error") and isinstance(res, dict):
         res["screenshot_error"] = shot_obj["error"]
+    if isinstance(res, dict) and res.get("ok") is False:
+        return _error_result(res, shot_obj)
     out: list[Any] = [json.dumps(res, ensure_ascii=False)]
     if isinstance(shot_obj, dict) and shot_obj.get("jpeg_b64"):
         jpg = base64.b64decode(shot_obj["jpeg_b64"])
@@ -666,8 +817,8 @@ def batch(
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--stop"]:
-        if _daemon_alive():
-            result = _daemon_req("/shutdown", {})
+        if _daemon_alive(allow_any_version=True):
+            result = _daemon_req("/shutdown", {}, allow_any_version=True)
             if not result.get("ok"):
                 raise SystemExit(result.get("error", "Could not stop the desktop service"))
         raise SystemExit(0)

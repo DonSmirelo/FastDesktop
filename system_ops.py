@@ -397,7 +397,10 @@ def _snapshot_path_for(app_id: str, app_cfg: dict[str, Any], profile: str, cfg: 
 def _validate_chromium_profile(app_cfg: dict[str, Any], profile: str) -> pathlib.Path:
     if not _PROFILE_RE.fullmatch(profile) or ".." in profile:
         raise PlanValidationError(f"INVALID_PROFILE: {profile!r}")
-    udd = pathlib.Path(app_cfg["user_data_dir"]).resolve()
+    udd_raw = app_cfg.get("user_data_dir")
+    if not udd_raw:
+        raise PlanValidationError("MISSING_APP_CONFIG_FIELD: Chromium app requires 'user_data_dir' in apps.json")
+    udd = pathlib.Path(str(udd_raw)).resolve()
     prof_dir = (udd / profile).resolve()
     try:
         prof_dir.relative_to(udd)
@@ -1151,7 +1154,10 @@ def _resolve_verified_ue_map(app_cfg: dict[str, Any], map_spec: str) -> tuple[st
     resolved = maps_dict.get(_norm_key(ms)) or maps_dict.get(ms) or ms
     if not _UE_MAP_RE.fullmatch(resolved) or ".." in resolved:
         raise PlanValidationError(f"INVALID_UE_MAP_PATH: {resolved!r} (must be canonical /Game/... path)")
-    proj = pathlib.Path(app_cfg["project"]).resolve()
+    proj_raw = app_cfg.get("project")
+    if not proj_raw:
+        raise PlanValidationError("MISSING_APP_CONFIG_FIELD: 'map' requires 'project' in apps.json")
+    proj = pathlib.Path(str(proj_raw)).resolve()
     content_root = (proj.parent / "Content").resolve()
     rel = resolved[len("/Game/"):]
     parts = rel.split("/")
@@ -1172,7 +1178,10 @@ def _resolve_verified_ue_map(app_cfg: dict[str, Any], map_spec: str) -> tuple[st
 # ==============================================================================
 def _find_chromium_profiles_with_sessions(app_cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Inspect all profiles in Chromium User Data and detect which have locked (active) Session_* files."""
-    udd = pathlib.Path(app_cfg["user_data_dir"])
+    udd_raw = app_cfg.get("user_data_dir")
+    if not udd_raw:
+        return []
+    udd = pathlib.Path(str(udd_raw))
     if not udd.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -1212,7 +1221,7 @@ def _save_parsed_tabs_snapshot(
     dry_run: bool,
 ) -> dict[str, Any]:
     tabs = parsed["tabs"]
-    forbidden_count = sum(1 for t in tabs if is_forbidden_tracker(t.get("url")))
+    forbidden_count = sum(1 for t in tabs if is_forbidden_tracker(t.get("url")) or is_forbidden_tracker(t.get("title")))
     snap_path = _snapshot_path_for(app_id, app_cfg, profile, cfg)
 
     now = _dt.datetime.now()
@@ -1376,7 +1385,12 @@ def _validate_single_step(step: dict[str, Any], cfg: dict[str, Any]) -> dict[str
             raise PlanValidationError(
                 f"DISALLOWED_OPEN_FIELDS for {app_id}: {sorted(extra_keys)} (allowed: {sorted(allowed_fields - {'op', 'target'})})"
             )
-        exe = pathlib.Path(app_cfg["exe"])
+        exe_raw = app_cfg.get("exe")
+        if not exe_raw:
+            raise PlanValidationError(f"MISSING_APP_CONFIG_FIELD: {app_id!r} requires 'exe' in apps.json")
+        exe = pathlib.Path(str(exe_raw))
+        if exe.suffix.lower() not in (".exe", ".com"):
+            raise PlanValidationError(f"UNSAFE_EXECUTABLE_EXT: {exe.name!r} (only .exe/.com allowed)")
         if not exe.is_file():
             raise PlanValidationError(f"EXE_NOT_FOUND: {exe}")
         cmd: list[str] = [str(exe)]
@@ -1441,6 +1455,8 @@ def _validate_single_step(step: dict[str, Any], cfg: dict[str, Any]) -> dict[str
             raise PlanValidationError(f"UNKNOWN_OR_NON_CHROMIUM_BROWSER: {target!r}")
         if step.get("snapshot_path") is not None:
             raise PlanValidationError("DISALLOWED_FIELD: custom 'snapshot_path' is not permitted; paths are managed by apps.json")
+        if not app_cfg.get("user_data_dir"):
+            raise PlanValidationError(f"MISSING_APP_CONFIG_FIELD: {app_id!r} requires 'user_data_dir' in apps.json")
         profile = step.get("profile")
         if profile is not None:
             _validate_chromium_profile(app_cfg, str(profile))
@@ -1465,7 +1481,12 @@ def _validate_single_step(step: dict[str, Any], cfg: dict[str, Any]) -> dict[str
             raise PlanValidationError(f"UNKNOWN_OR_NON_CHROMIUM_BROWSER: {target!r}")
         if step.get("snapshot_path") is not None:
             raise PlanValidationError("DISALLOWED_FIELD: custom 'snapshot_path' is not permitted; paths are managed by apps.json")
-        exe = pathlib.Path(app_cfg["exe"])
+        exe_raw = app_cfg.get("exe")
+        if not exe_raw:
+            raise PlanValidationError(f"MISSING_APP_CONFIG_FIELD: {app_id!r} requires 'exe' in apps.json")
+        exe = pathlib.Path(str(exe_raw))
+        if exe.suffix.lower() not in (".exe", ".com"):
+            raise PlanValidationError(f"UNSAFE_EXECUTABLE_EXT: {exe.name!r} (only .exe/.com allowed)")
         if not exe.is_file():
             raise PlanValidationError(f"EXE_NOT_FOUND: {exe}")
         prof = str(step.get("profile") or app_cfg.get("default_profile") or "Default")
@@ -1505,11 +1526,31 @@ def prepare_system_plan(
     soe = _strict_bool(stop_on_error, "stop_on_error", True)
     if steps is not None and not isinstance(steps, list):
         raise PlanValidationError("steps must be a list of step objects")
-    cfg = load_apps_config(config_path)
+    try:
+        cfg = load_apps_config(config_path)
+    except (OSError, ValueError) as exc:
+        raise PlanValidationError(f"APPS_CONFIG_ERROR: {exc}") from exc
     expanded = _expand_raw_steps(steps, preset, cfg)
     if not expanded:
         expanded = [{"op": "status"}]
     validated = [_validate_single_step(s, cfg) for s in expanded]
+    est_budget = 0.0
+    for s in validated:
+        sop = s["op"]
+        if sop == "wait":
+            est_budget += float(s.get("sec", 0.0))
+        elif sop == "close":
+            est_budget += float(s.get("timeout_sec", 5.0)) + (2.5 if s.get("force") else 0.0)
+        elif sop == "close_and_remember_tabs":
+            est_budget += float(s.get("timeout_sec", 6.0)) + 3.0
+        elif sop == "open":
+            est_budget += float(s.get("wait_window_sec", 0.0)) + 1.0
+        elif sop == "restore_tabs":
+            est_budget += 3.0
+    if est_budget > 90.0:
+        raise PlanValidationError(
+            f"PLAN_TIMEOUT_BUDGET_EXCEEDED: worst-case plan duration {est_budget:.1f}s exceeds 90.0s limit"
+        )
     mutating = {"open", "close", "close_and_remember_tabs", "restore_tabs"}
     needs_lock = (not dry) and any(s["op"] in mutating for s in validated)
     return PreparedPlan(
@@ -1613,6 +1654,7 @@ def _exec_close_pinned(
     force: bool,
     dry_run: bool,
     on_first_action: Callable[[], None] | None = None,
+    browser_wide_exit: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     label = app_cfg.get("label", app_id)
@@ -1675,7 +1717,25 @@ def _exec_close_pinned(
     if on_first_action is not None:
         on_first_action()
 
-    # Step 1: Verify pinned process alive FIRST, then re-verify EXACT HWND->PID immediately before PostMessageW(WM_CLOSE)
+    # Step 1: Verify pinned process alive FIRST, then re-verify EXACT HWND->PID immediately before signaling.
+    # For multi-window Chromium in close_and_remember_tabs, fail closed rather than sending per-window WM_CLOSE
+    # (which writes kCommandWindowClosed for earlier windows and truncates Session_* tabs).
+    if browser_wide_exit and len(close_targets) > 1:
+        return {
+            "ok": False,
+            "op": "close",
+            "target": app_id,
+            "label": label,
+            "windows_closed": False,
+            "processes_exited": False,
+            "reason": "multi_window_chromium_unsafe",
+            "error": (
+                f"{label} has {len(close_targets)} open windows; closing windows individually would drop tabs "
+                "from earlier windows in Session_*. Close extra windows or exit the browser manually first."
+            ),
+            "open_window_count": len(close_targets),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
     signaled_hwnds: list[int] = []
     if _user32 is not None:
         for w in close_targets:
@@ -1797,9 +1857,13 @@ def _exec_close_pinned(
         }
 
     # Explicit force=True on strictly pinned (pid, create_time) processes ONLY
+    if _abort_requested():
+        raise SystemAbort("ABORTED_BY_USER_ESC")
     ps_targets = []
     if psutil is not None:
         for pp in alive:
+            if _abort_requested():
+                raise SystemAbort("ABORTED_BY_USER_ESC")
             if not _is_pinned_alive(pp):
                 continue
             try:
@@ -1811,7 +1875,11 @@ def _exec_close_pinned(
                 pass
         if ps_targets:
             _, still_ps = psutil.wait_procs([p for _, p in ps_targets], timeout=1.5)
+            if _abort_requested():
+                raise SystemAbort("ABORTED_BY_USER_ESC")
             for p in still_ps:
+                if _abort_requested():
+                    raise SystemAbort("ABORTED_BY_USER_ESC")
                 try:
                     p.kill()
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -2019,6 +2087,7 @@ def _exec_close_and_remember_tabs(
             force=False,
             dry_run=False,
             on_first_action=on_first_action,
+            browser_wide_exit=True,
         )
         if not close_res.get("ok"):
             return {
@@ -2051,7 +2120,7 @@ def _exec_close_and_remember_tabs(
                 break
             if winerr != ERROR_SHARING_VIOLATION or time.monotonic() >= unlock_deadline:
                 break
-            time.sleep(0.05)
+            _abortable_sleep(0.05)
 
         if err or parsed is None or sfile is None:
             errors.append(f"{prof}: {err}")
@@ -2170,7 +2239,7 @@ def _plan_restore_batches(
         raw_url = str(tab.get("url") or "")
         title = str(tab.get("title") or "")
         clean_u, rej = _validate_http_url(raw_url)
-        if rej == "forbidden_tracker":
+        if rej == "forbidden_tracker" or is_forbidden_tracker(title):
             skipped_forbidden.append({"title": title, "url": raw_url})
             continue
         if rej == "non_http":
@@ -2269,6 +2338,8 @@ def _exec_restore_tabs(
         if on_first_action is not None:
             on_first_action()
         for idx_b, batch_urls in enumerate(batches_planned):
+            if _abort_requested():
+                raise SystemAbort("ABORTED_BY_USER_ESC")
             cmd = [str(exe), f"--profile-directory={profile}", "--new-window", *batch_urls]
             proc, det_ok, b_err = _launch_detached(cmd, cwd=str(exe.parent))
             launched_pids.append(int(proc.pid))
@@ -2277,7 +2348,7 @@ def _exec_restore_tabs(
                 if b_err:
                     breakaway_errors.append(b_err)
             if idx_b + 1 < len(batches_planned):
-                time.sleep(0.15)
+                _abortable_sleep(0.15)
 
     return {
         "ok": True,

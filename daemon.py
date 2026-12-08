@@ -9,6 +9,7 @@ import ctypes
 import ctypes.wintypes as wt
 import hashlib
 import hmac
+import http.client
 import http.server
 import io
 import json
@@ -101,7 +102,8 @@ gdi32 = ctypes.windll.gdi32
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
-from runtime_paths import HTTP_PORT, STATE_DIR, TOKEN_PATH, VERSION
+from runtime_paths import HTTP_PORT, STATE_DIR, TOKEN_PATH, VERSION, current_session_id
+_SESSION_ID = current_session_id()
 _REQUEST_OPERATOR = threading.local()
 HUD_HEIGHT = 76
 MAX_BODY_BYTES = 262_144
@@ -367,6 +369,8 @@ gdi32.BitBlt.argtypes = (
 gdi32.BitBlt.restype = wt.BOOL
 gdi32.GdiFlush.argtypes = ()
 gdi32.GdiFlush.restype = wt.BOOL
+user32.PeekMessageW.argtypes = (ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT)
+user32.PeekMessageW.restype = wt.BOOL
 
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
@@ -508,7 +512,7 @@ def _load_or_create_token_atomic() -> str:
 
 
 def _compute_health_hmac(token: str, challenge: str) -> str:
-    msg = f"fast-desktop:{VERSION}:{challenge}".encode("utf-8")
+    msg = f"fast-desktop:{VERSION}:{_SESSION_ID}:{challenge}".encode("utf-8")
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
@@ -749,6 +753,7 @@ class OverlayEngine:
         self.lease_id: str | None = None
         self.lease_owner: str | None = None
         self._capture_suppress: int = 0
+        self._suppress_gen: int = 0
         self._overlay_hwnds: tuple[int, int, int] = (0, 0, 0)
         self.lease_expires_at: float = 0.0
         self.hooks_ok: bool = True
@@ -786,6 +791,7 @@ class OverlayEngine:
         self.pause_id: str | None = None
         self.pause_reason: str | None = None
         self.paused_at: float = 0.0
+        self._esc_seq: int = 0
         self._esc_watch_until: float = 0.0
         self._esc_watch_timer: threading.Timer | None = None
         self._esc_watch_gen: int = 0
@@ -805,7 +811,7 @@ class OverlayEngine:
 
         self.font_main, self.font_sub, self.font_timer = _hud_fonts()
 
-        self._glow_bgra_cache: collections.OrderedDict[tuple[int, int], bytes] = collections.OrderedDict()
+        self._glow_bgra_cache: collections.OrderedDict[tuple[int, int, str], bytes] = collections.OrderedDict()
         self._glow_bgra_max_entries = 4
         self._glow_bgra_max_bytes = 96 * 1024 * 1024
         self._ui_ready = threading.Event()
@@ -832,16 +838,26 @@ class OverlayEngine:
     def pause_reply_dict(self) -> dict[str, Any]:
         st = self.get_pause_state()
         pid = st["pause_id"] or ""
+        reason = st["pause_reason"] or ""
+        is_esc = ("esc" in reason.lower()) or not reason
+        kind = "user_esc" if is_esc else "safety_pause"
+        if is_esc:
+            err = _hud_text(
+                f"PAUSED_BY_USER_ESC ({pid}): пользователь нажал физический Esc. "
+                f"НЕ повторяй действие автоматически — спроси пользователя (продолжить, скорректировать или отменить) "
+                f"и только после его ответа вызови resume_control(pause_id={pid!r}).",
+                f"PAUSED_BY_USER_ESC ({pid}): user pressed physical Esc. "
+                f"DO NOT retry automatically — ask the user whether to continue, adjust, or cancel, "
+                f"and call resume_control(pause_id={pid!r}) only after explicit confirmation.",
+            )
+        else:
+            err = f"PAUSED_BY_SAFETY ({pid}): {reason}. Ask the user before calling resume_control(pause_id={pid!r})."
         return {
             "ok": False,
             "user_paused": True,
-            "abort_kind": "user_esc",
+            "abort_kind": kind,
             "pause_id": pid,
-            "error": (
-                f"PAUSED_BY_USER_ESC ({pid}): пользователь нажал физический Esc. "
-                f"НЕ повторяй действие автоматически — спроси пользователя (продолжить, скорректировать или отменить) "
-                f"и только после его ответа вызови resume_control(pause_id={pid!r})."
-            ),
+            "error": err,
         }
 
     def trip_system_pause(self, reason: str) -> str:
@@ -859,7 +875,7 @@ class OverlayEngine:
             self.abort_reason = self.pause_reason
             self.abort_event.set()
             self.phase = "aborted"
-            self.text = f"ПАУЗА (SAFETY) · {self.pause_reason[:44]}"
+            self.text = _hud_text(f"ПАУЗА (SAFETY) · {self.pause_reason[:44]}", f"PAUSED (SAFETY) · {self.pause_reason[:44]}")
             self.hud_hide_at = now + 12.0
             return self.pause_id
 
@@ -1133,7 +1149,14 @@ class OverlayEngine:
         with self.lock:
             if self.user_paused:
                 return False
+            seq0 = self._esc_seq
             self.abort_event.clear()
+            if self.user_paused or self._esc_seq != seq0:
+                self.abort_event.set()
+                self.glow_active = False
+                self.shield_active = False
+                self._in_active_control = False
+                return False
             self.abort_reason = None
             self.glow_bounds = bounds
             self.glow_active = True
@@ -1151,12 +1174,14 @@ class OverlayEngine:
                     pass
                 self._esc_watch_timer = None
         # Zero-gap hook upgrade: keep existing WH_KEYBOARD_LL uninterrupted, toggle WH_MOUSE_LL in-place
-        if not self._ensure_hooks(bool(shield)):
+        if not self._ensure_hooks(bool(shield)) or self.user_paused or self._esc_seq != seq0:
             with self.lock:
                 self.glow_active = False
                 self.shield_active = False
                 self.glow_hold_until = 0.0
                 self._in_active_control = False
+                if self.user_paused or self._esc_seq != seq0:
+                    self.abort_event.set()
             return False
         if status_text:
             self.set_hud("control", status_text, hold_sec=30.0, force=True)
@@ -1186,9 +1211,11 @@ class OverlayEngine:
         return blocked
 
     def _build_glow_bgra(self, w: int, h: int) -> bytes:
-        cached = self._glow_bgra_cache.get((w, h))
+        lang = guide_language()
+        ckey = (w, h, lang)
+        cached = self._glow_bgra_cache.get(ckey)
         if cached is not None:
-            self._glow_bgra_cache.move_to_end((w, h))
+            self._glow_bgra_cache.move_to_end(ckey)
             return cached
         sw, sh = max(64, w // 4), max(64, h // 4)
         spread = max(16, 140 // 4)
@@ -1208,13 +1235,15 @@ class OverlayEngine:
         rgba.putalpha(alpha)
 
         d = ImageDraw.Draw(rgba)
-        pw, ph = 368, 36
+        banner_txt = _hud_text("Автономный режим · Мышь защищена · Esc — стоп", "Autonomous mode · Mouse shielded · Esc to stop")
+        tw = int(d.textlength(banner_txt, font=self.font_sub))
+        pw, ph = max(368, tw + 52), 36
         px1, py1 = (w - pw) // 2, 16
         d.rounded_rectangle([px1, py1, px1 + pw, py1 + ph], radius=18, fill=(255, 247, 242, 244), outline=(217, 119, 87, 205), width=2)
         d.ellipse([px1 + 14, py1 + 13, px1 + 24, py1 + 23], fill=(217, 119, 87, 255))
-        d.text((px1 + 34, py1 + 8), "Автономный режим · Мышь защищена · Esc — стоп", fill=(185, 88, 56, 255), font=self.font_sub)
+        d.text((px1 + 34, py1 + 8), banner_txt, fill=(185, 88, 56, 255), font=self.font_sub)
         bgra = _rgba_to_premultiplied_bgra(rgba)
-        self._glow_bgra_cache[(w, h)] = bgra
+        self._glow_bgra_cache[ckey] = bgra
         while (
             len(self._glow_bgra_cache) > self._glow_bgra_max_entries
             or (len(self._glow_bgra_cache) > 1 and sum(len(v) for v in self._glow_bgra_cache.values()) > self._glow_bgra_max_bytes)
@@ -1314,19 +1343,21 @@ class OverlayEngine:
                 kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if kb.vkCode == VK_ESCAPE and not (kb.flags & LLKHF_INJECTED):
                     now_esc = time.monotonic()
+                    self._esc_seq += 1
                     self.shield_active = False
                     self.glow_active = False
                     self.glow_hold_until = 0.0
                     self.phantom_visible = False
                     self.phantom_hide_at = 0.0
                     self.user_paused = True
-                    self.pause_id = f"pause-{secrets.token_hex(4)}"
+                    if not self.pause_id:
+                        self.pause_id = f"pause-{secrets.token_hex(4)}"
                     self.pause_reason = "physical Esc pressed by user"
                     self.paused_at = now_esc
                     self.abort_reason = "physical Esc pressed by user"
                     self.abort_event.set()
                     self.phase = "aborted"
-                    self.text = "ПАУЗА (ESC) · Жду решения пользователя"
+                    self.text = _hud_text("ПАУЗА (ESC) · Жду решения пользователя", "PAUSED (ESC) · Waiting for user")
                     self.hud_hide_at = now_esc + 12.0
                     self.hud_muted_until = now_esc + 4.0
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
@@ -1393,12 +1424,14 @@ class OverlayEngine:
                 self.hooks_active = False
                 self._hook_ready.set()
             return
+        msg = wt.MSG()
+        # Force creation of the thread message queue BEFORE signalling _hook_ready so PostThreadMessageW never drops WM_QUIT
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         if gen == self._hook_gen:
             self.hooks_ok = True
             self.hooks_active = True
             self._mouse_hook_installed = bool(h_ms)
             self._hook_ready.set()
-        msg = wt.MSG()
         try:
             if stop_ev is not None and stop_ev.is_set():
                 return
@@ -1435,6 +1468,7 @@ class OverlayEngine:
             if active:
                 was_visible = bool(self.glow_active or self.phantom_visible or (self.hud_hide_at > time.monotonic() and self.phase != "idle"))
                 self._capture_suppress += 1
+                self._suppress_gen += 1
             else:
                 self._capture_suppress = max(0, self._capture_suppress - 1)
             hwnds = self._overlay_hwnds
@@ -1475,6 +1509,7 @@ class OverlayEngine:
         hud_shown = False
         glow_shown = False
         cur_shown = False
+        last_suppress_gen = 0
         hud_rect: tuple[int, int, int, int] | None = None
         glow_rect: tuple[int, int, int, int] | None = None
         cur_rect: tuple[int, int, int, int] | None = None
@@ -1493,6 +1528,7 @@ class OverlayEngine:
                         hud_operator = self.hud_operator
                         elapsed = now - self.step_started
                         suppressed = self._capture_suppress > 0
+                        cur_sup_gen = self._suppress_gen
                         hud_visible = (not suppressed) and self.hud_hide_at > now and phase != "idle"
                         hud_disp = self.hud_display
                         if self.glow_hold_until > 0.0 and now >= self.glow_hold_until:
@@ -1507,6 +1543,15 @@ class OverlayEngine:
                         if not hud_visible and self.hud_hide_at != 0.0 and now >= self.hud_hide_at:
                             self.phase = "idle"
                             self.hud_hide_at = 0.0
+
+                    if cur_sup_gen != last_suppress_gen:
+                        last_suppress_gen = cur_sup_gen
+                        hud_shown = False
+                        glow_shown = False
+                        cur_shown = False
+                        hud_rect = None
+                        glow_rect = None
+                        cur_rect = None
 
                     try:
                         if hud_visible:
@@ -1717,6 +1762,17 @@ def _normalize_key_combo(raw: str) -> str:
     return _canonicalize_parts(norm_parts, raw)
 
 
+def _release_input_with_retry(inp: INPUT, label: str) -> bool:
+    """Retry UP SendInput up to 3 times; trip fail-closed system pause if OS/UIPI still rejects it."""
+    for attempt in range(3):
+        if _send_inputs(inp, strict=False) > 0:
+            return True
+        time.sleep(0.012 * (attempt + 1))
+    if OVERLAY is not None:
+        OVERLAY.trip_system_pause(f"input_release_failed: stuck {label}")
+    return False
+
+
 def _press_combo(combo: str, repeat: int = 1, abort_event: threading.Event | None = None, scancode: bool = False) -> None:
     norm_combo = _normalize_key_combo(combo)
     parts = norm_combo.split("+")
@@ -1727,6 +1783,7 @@ def _press_combo(combo: str, repeat: int = 1, abort_event: threading.Event | Non
             return
         pressed: list[int] = []
         main_down = False
+        release_failed: list[str] = []
         try:
             for m in mods:
                 _send_inputs(_vk_input(m, False, scancode=scancode))
@@ -1740,10 +1797,14 @@ def _press_combo(combo: str, repeat: int = 1, abort_event: threading.Event | Non
             time.sleep(0.006)
         finally:
             if main_down:
-                _send_inputs(_vk_input(main_vk, True, scancode=scancode), strict=False)
+                if not _release_input_with_retry(_vk_input(main_vk, True, scancode=scancode), f"vk=0x{main_vk:02X}"):
+                    release_failed.append(f"vk=0x{main_vk:02X}")
             for m in reversed(pressed):
-                _send_inputs(_vk_input(m, True, scancode=scancode), strict=False)
+                if not _release_input_with_retry(_vk_input(m, True, scancode=scancode), f"mod=0x{m:02X}"):
+                    release_failed.append(f"mod=0x{m:02X}")
                 time.sleep(0.005)
+        if release_failed:
+            raise InputBlockedError(f"input_release_failed: {', '.join(release_failed)}")
         if repeat > 1:
             time.sleep(0.014)
 
@@ -1918,6 +1979,11 @@ class _BurstCaptureWorker:
             l, t, r, b = self.rect
             if r <= l or b <= t or (r - l) * (b - t) > _MAX_SCREENSHOT_PIXELS:
                 self.error = f"invalid or oversized burst capture rect {list(self.rect)}"
+                self.ready_ev.set()
+                return
+            _chk_p, _chk_err = _validate_local_fs_path(str(self.out_dir))
+            if _chk_err or _chk_p is None:
+                self.error = f"BLOCKED: burst_capture resolved dir forbidden ({_chk_err})"
                 self.ready_ev.set()
                 return
             self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -2296,7 +2362,8 @@ def _atomic_phantom_click(
             if i < clicks - 1:
                 time.sleep(0.042)
         for m in reversed(pressed):
-            _send_inputs(_vk_input(m, True), strict=False)
+            if not _release_input_with_retry(_vk_input(m, True), f"mod=0x{m:02X}"):
+                raise InputBlockedError(f"input_release_failed: mod=0x{m:02X}")
             time.sleep(0.005)
         pressed.clear()
         if restore_user_cursor:
@@ -2308,11 +2375,11 @@ def _atomic_phantom_click(
             time.sleep(POST_CLICK_SETTLE_SEC)
     finally:
         if btn_down:
-            _send_inputs(INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(dwFlags=up_flag))), strict=False)
+            _release_input_with_retry(INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(dwFlags=up_flag))), f"mouse_{button}_up")
         for m in reversed(pressed):
-            _send_inputs(_vk_input(m, True), strict=False)
+            _release_input_with_retry(_vk_input(m, True), f"mod=0x{m:02X}")
             time.sleep(0.005)
-        if restore_user_cursor:
+        if restore_user_cursor and not overlay.abort_event.is_set() and not overlay.user_paused:
             _move_physical_cursor(orig_x, orig_y)
 
 
@@ -2376,7 +2443,7 @@ def _atomic_phantom_scroll(
             _send_inputs(INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(mouseData=int(dx) * 120 & 0xFFFFFFFF, dwFlags=MOUSEEVENTF_HWHEEL))))
         time.sleep(0.012)
     finally:
-        if restore_user_cursor:
+        if restore_user_cursor and not overlay.abort_event.is_set() and not overlay.user_paused:
             _move_physical_cursor(orig_x, orig_y)
 
 
@@ -2425,16 +2492,17 @@ def _atomic_phantom_drag(
                 break
     finally:
         if btn_down:
-            _send_inputs(INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))), strict=False)
+            _release_input_with_retry(INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))), "mouse_left_up")
             time.sleep(0.012)
         for m in reversed(pressed):
-            _send_inputs(_vk_input(m, True), strict=False)
+            _release_input_with_retry(_vk_input(m, True), f"mod=0x{m:02X}")
             time.sleep(0.005)
-        if restore_user_cursor:
+        if restore_user_cursor and not overlay.abort_event.is_set() and not overlay.user_paused:
             delay = _resolve_restore_delay(restore_delay_sec, POST_DRAG_RESTORE_DELAY_SEC)
             if delay > 0.0 and not overlay.abort_event.is_set():
                 overlay.abort_event.wait(timeout=delay)
-            _move_physical_cursor(orig_x, orig_y)
+            if not overlay.abort_event.is_set() and not overlay.user_paused:
+                _move_physical_cursor(orig_x, orig_y)
 
 
 def _quiet_click_hwnd(overlay: OverlayEngine, hwnd: int, screen_x: int, screen_y: int, button: str = "left") -> dict[str, Any]:
@@ -2476,9 +2544,13 @@ def _encode_jpeg_fit(img: Image.Image, max_width: int | None, quality: int, inli
     w, h = img.size
     cur = img
     scale = 1.0
-    if max_width and w > max_width:
-        scale = w / float(max_width)
-        cur = img.resize((int(max_width), max(1, int(round(h / scale)))), Image.Resampling.BOX)
+    if max_width is not None:
+        mw_int = int(max_width)
+        if mw_int <= 0:
+            raise ValueError(f"max_width must be > 0 (got {mw_int})")
+        if w > mw_int:
+            scale = w / float(mw_int)
+            cur = img.resize((mw_int, max(1, int(round(h / scale)))), Image.Resampling.BOX)
 
     def enc(im: Image.Image, q: int) -> bytes:
         buf = io.BytesIO()
@@ -2565,7 +2637,103 @@ def _encode_jpeg_fit(img: Image.Image, max_width: int | None, quality: int, inli
     return data, cur.width, cur.height, round(scale, 6)
 
 
+def _subtract_rect(
+    rect: tuple[int, int, int, int],
+    occluders: list[tuple[int, int, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """Return non-overlapping pieces of `rect` not covered by any rectangle in `occluders`."""
+    pieces: list[tuple[int, int, int, int]] = [rect]
+    for ol, ot, or_, ob in occluders:
+        if not pieces:
+            break
+        nxt: list[tuple[int, int, int, int]] = []
+        for l, t, r, b in pieces:
+            if or_ <= l or ol >= r or ob <= t or ot >= b:
+                nxt.append((l, t, r, b))
+                continue
+            if ot > t:
+                nxt.append((l, t, r, ot))
+            if ob < b:
+                nxt.append((l, ob, r, b))
+            mid_t = max(t, ot)
+            mid_b = min(b, ob)
+            if ol > l:
+                nxt.append((l, mid_t, ol, mid_b))
+            if or_ < r:
+                nxt.append((or_, mid_t, r, mid_b))
+        pieces = nxt
+    return pieces
+
+
+def _window_is_opaque_occluder(hwnd: int) -> bool:
+    try:
+        ex = int(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))
+        if ex & (win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _redact_passwords_in_rect(img: Image.Image, cap_rect: tuple[int, int, int, int]) -> tuple[Image.Image, int, int]:
+    """Z-order-aware fail-closed password redaction for screen captures without evicting live UIA snapshots."""
+    if UIA is None:
+        raise PermissionError("BLOCKED: UIA engine unavailable for password redaction")
+    l, t, r, b = cap_rect
+    pw_rects: list[tuple[int, int, int, int]] = []
+    higher_opaque: list[tuple[int, int, int, int]] = []
+    unscanned_masks = 0
+    checked = 0
+    for winfo in _list_windows():
+        if winfo.get("minimized") or winfo.get("cloaked"):
+            continue
+        wr = winfo.get("rect")
+        if not wr or len(wr) != 4:
+            continue
+        wl, wt_y, wr_x, wb = [int(v) for v in wr]
+        if wr_x <= l or wl >= r or wb <= t or wt_y >= b:
+            continue
+        inter = (max(l, wl), max(t, wt_y), min(r, wr_x), min(b, wb))
+        vis_parts = _subtract_rect(inter, higher_opaque)
+        if not vis_parts:
+            continue
+        if _is_forbidden_tracker(winfo.get("title", "")):
+            raise PermissionError("BLOCKED: read-only tracker window overlaps screenshot region")
+        checked += 1
+        if checked > 12:
+            pw_rects.extend(vis_parts)
+            unscanned_masks += 1
+        else:
+            try:
+                scan = UIA.scan_password_rects(
+                    hwnd=int(winfo["hwnd"]),
+                    win_rect=(wl, wt_y, wr_x, wb),
+                    capture_rect=inter,
+                    pid=int(winfo.get("pid") or 0),
+                    max_depth=30,
+                    timeout_sec=1.2,
+                )
+                if scan.get("password_scan_complete"):
+                    for pr in scan.get("password_rects") or []:
+                        pr_t = (int(pr[0]), int(pr[1]), int(pr[2]), int(pr[3]))
+                        pw_rects.extend(_subtract_rect(pr_t, higher_opaque))
+                else:
+                    pw_rects.extend(vis_parts)
+                    unscanned_masks += 1
+            except uia_engine.UiaBlockedError as ube:
+                raise PermissionError(str(ube)) from ube
+            except Exception:
+                pw_rects.extend(vis_parts)
+                unscanned_masks += 1
+        if _window_is_opaque_occluder(int(winfo["hwnd"])):
+            higher_opaque.append(inter)
+    redacted = uia_engine.redact_password_rects(img, cap_rect, pw_rects) if pw_rects else img
+    return redacted, len(pw_rects) - unscanned_masks, unscanned_masks
+
+
 def _capture_screen(display: int | None = None, region: list[int] | None = None, max_width: int | None = 860, quality: int = 58, inline: bool = False) -> tuple[bytes, dict[str, Any]]:
+    if max_width is not None and int(max_width) <= 0:
+        raise ValueError(f"max_width must be > 0 (got {max_width})")
     if region is not None:
         if not isinstance(region, (list, tuple)) or len(region) != 4:
             raise ValueError("region must be a 4-element list [left, top, right, bottom]")
@@ -2583,8 +2751,11 @@ def _capture_screen(display: int | None = None, region: list[int] | None = None,
         l, t, r, b = _monitor_bounds(display)
         if (r - l) * (b - t) > _MAX_SCREENSHOT_PIXELS:
             raise ValueError(f"display area {(r - l) * (b - t)} exceeds maximum {_MAX_SCREENSHOT_PIXELS} pixels")
+    if _any_forbidden_window_overlapping((l, t, r, b)):
+        raise PermissionError("BLOCKED: read-only tracker window overlaps screenshot region")
     w, h = max(1, r - l), max(1, b - t)
     img = _grab_screen_roi((l, t, r, b))
+    img, pw_count, unscanned_masks = _redact_passwords_in_rect(img, (l, t, r, b))
     data, iw, ih, scale = _encode_jpeg_fit(img, max_width, quality, inline)
     pt = _get_cursor()
     return data, {
@@ -2593,6 +2764,8 @@ def _capture_screen(display: int | None = None, region: list[int] | None = None,
         "img_size": [iw, ih],
         "scale": scale,
         "bytes": len(data),
+        "redacted_passwords": pw_count,
+        "unscanned_window_masks": unscanned_masks,
         "cursor": [pt[0], pt[1]],
         "active_window": _get_window_text(win32gui.GetForegroundWindow()),
     }
@@ -2828,6 +3001,12 @@ class _PrintWindowWorkerPool:
                 p.wait(timeout=0.5)
             except Exception:
                 pass
+            for pipe in (p.stdin, p.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         self._close_shm_locked()
 
     def _ensure_proc_locked(self) -> subprocess.Popen:
@@ -2979,6 +3158,8 @@ def _grab_window_pil_printwindow(hwnd: int, timeout_sec: float = 3.2) -> tuple[b
 
 
 def _capture_window_occluded(hwnd: int, max_width: int | None = 960, quality: int = 62, inline: bool = False) -> tuple[bool, bytes, dict[str, Any]]:
+    if max_width is not None and int(max_width) <= 0:
+        raise ValueError(f"max_width must be > 0 (got {max_width})")
     ok, img, (l, t, r, b) = _grab_window_pil_printwindow(hwnd)
     if not ok or img is None:
         return False, b"", {
@@ -2987,15 +3168,39 @@ def _capture_window_occluded(hwnd: int, max_width: int | None = 960, quality: in
             "print_window_ok": False,
             "window_rect": [l, t, r, b],
         }
+    if UIA is None:
+        raise PermissionError("BLOCKED: UIA engine unavailable for password redaction")
+    _proc_name, pid_val = _proc_name_for_hwnd(hwnd)
+    live_title = _get_window_text(hwnd) if win32gui.IsWindow(hwnd) else ""
+    try:
+        scan = UIA.scan_password_rects(
+            hwnd=hwnd,
+            win_rect=(l, t, r, b),
+            capture_rect=(l, t, r, b),
+            pid=pid_val,
+            max_depth=30,
+            timeout_sec=2.5,
+        )
+    except uia_engine.UiaBlockedError as ube:
+        raise PermissionError(str(ube)) from ube
+    except uia_engine.UiaError as ue:
+        raise PermissionError(f"BLOCKED: password redaction scan failed in quiet_window ({ue})") from ue
+    if not scan.get("password_scan_complete"):
+        raise PermissionError("BLOCKED: incomplete password redaction scan in quiet_window")
+    pw_rects = [tuple(int(v) for v in pr) for pr in (scan.get("password_rects") or [])]
+    if pw_rects:
+        img = uia_engine.redact_password_rects(img, (l, t, r, b), pw_rects)
     data, iw, ih, scale = _encode_jpeg_fit(img, max_width, quality, inline)
     return True, data, {
         "hwnd": hwnd,
-        "title": _get_window_text(hwnd) if win32gui.IsWindow(hwnd) else "",
+        "title": live_title,
         "print_window_ok": True,
         "window_rect": [l, t, r, b],
         "img_size": [iw, ih],
         "scale": scale,
         "bytes": len(data),
+        "redacted_passwords": len(pw_rects),
+        "password_scan_complete": True,
     }
 
 
@@ -3370,27 +3575,50 @@ def _pick_best_window_match(matches: list[dict[str, Any]]) -> dict[str, Any]:
     return pool[0]
 
 
-def _find_window(title_sub: str | None = None, hwnd: int | None = None, match_mode: str = "substring") -> dict[str, Any] | None:
+def _find_window(
+    title_sub: str | None = None,
+    hwnd: int | None = None,
+    match_mode: str = "substring",
+    process: str | None = None,
+    strict_unique: bool = False,
+) -> dict[str, Any] | None:
     mode = _validate_match_mode(match_mode)
     if hwnd is not None:
         return _inspect_hwnd_direct(int(hwnd))
-    if not title_sub:
+    proc_filter = _normalize_title_loose(process) if process else ""
+    if proc_filter.endswith("exe") and (process or "").strip().lower().endswith(".exe"):
+        proc_filter = _normalize_title_loose((process or "").strip()[:-4])
+    if not title_sub and not proc_filter:
         return None
     wins = _list_windows()
+    if proc_filter:
+        wins = [w for w in wins if _normalize_title_loose(w.get("process")) == proc_filter]
+        if not wins:
+            return None
+        if not title_sub:
+            for only_visible in (True, False):
+                pool = [w for w in wins if (not only_visible or not w["minimized"]) and not w.get("cloaked")]
+                if len(pool) == 1:
+                    return pool[0]
+                if len(pool) > 1:
+                    if strict_unique:
+                        raise WindowMatchError(f"AMBIGUOUS_WINDOW: {len(pool)} windows belong to process {process!r}")
+                    return _pick_best_window_match(pool)
+            return _pick_best_window_match(wins)
     for only_visible in (True, False):
         matches = [
             w for w in wins
             if (not only_visible or not w["minimized"])
-            and _title_matches(w["title"], title_sub, mode)
+            and _title_matches(w["title"], str(title_sub), mode)
             and (mode != "figma_file" or "figma" in _normalize_title(w.get("process")) or "figma" in _normalize_title(w["title"]))
         ]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
-            if mode == "figma_file":
-                raise WindowMatchError(f"AMBIGUOUS_WINDOW: {len(matches)} Figma windows match {title_sub!r}")
+            if mode == "figma_file" or strict_unique:
+                raise WindowMatchError(f"AMBIGUOUS_WINDOW: {len(matches)} windows match {title_sub!r}")
             return _pick_best_window_match(matches)
-    if mode == "substring":
+    if mode == "substring" and not proc_filter and title_sub:
         needle = _normalize_title_loose(title_sub)
         if needle:
             pmatches = [w for w in wins if needle in _normalize_title_loose(w.get("process"))]
@@ -3399,13 +3627,19 @@ def _find_window(title_sub: str | None = None, hwnd: int | None = None, match_mo
     return None
 
 
-def _focus_window(title_sub: str | None = None, hwnd: int | None = None, match_mode: str = "substring") -> dict[str, Any]:
+def _focus_window(
+    title_sub: str | None = None,
+    hwnd: int | None = None,
+    match_mode: str = "substring",
+    process: str | None = None,
+    strict_unique: bool = False,
+) -> dict[str, Any]:
     try:
-        match = _find_window(title_sub=title_sub, hwnd=hwnd, match_mode=match_mode)
+        match = _find_window(title_sub=title_sub, hwnd=hwnd, match_mode=match_mode, process=process, strict_unique=strict_unique)
     except WindowMatchError as e:
         return {"ok": False, "error": str(e)}
     if not match:
-        return {"ok": False, "error": f"No visible window matching {title_sub or hwnd!r}"}
+        return {"ok": False, "error": f"No visible window matching {title_sub or process or hwnd!r}"}
     if _is_forbidden_tracker(match["title"]):
         return {"ok": False, "error": "BLOCKED: read-only tracker window interaction is forbidden"}
     thwnd = match["hwnd"]
@@ -3451,7 +3685,54 @@ def _focus_window(title_sub: str | None = None, hwnd: int | None = None, match_m
     }
 
 
-def _clipboard_op(mode: str = "info", text: str | None = None) -> dict[str, Any]:
+def _clipboard_set_hdrop(resolved_paths: list[str]) -> None:
+    """Populate Windows clipboard CF_HDROP using canonical GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT)."""
+    header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+    body = ("\x00".join(resolved_paths) + "\x00\x00").encode("utf-16le")
+    payload = header + body
+    GMEM_MOVEABLE = 0x0002
+    GMEM_ZEROINIT = 0x0040
+    kernel32.GlobalAlloc.argtypes = (wt.UINT, ctypes.c_size_t)
+    kernel32.GlobalAlloc.restype = wt.HGLOBAL
+    kernel32.GlobalLock.argtypes = (wt.HGLOBAL,)
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = (wt.HGLOBAL,)
+    kernel32.GlobalUnlock.restype = wt.BOOL
+    kernel32.GlobalFree.argtypes = (wt.HGLOBAL,)
+    kernel32.GlobalFree.restype = wt.HGLOBAL
+    user32.SetClipboardData.argtypes = (wt.UINT, wt.HANDLE)
+    user32.SetClipboardData.restype = wt.HANDLE
+
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+    if not hmem:
+        raise OSError("GlobalAlloc failed for CF_HDROP")
+    ptr = kernel32.GlobalLock(hmem)
+    if not ptr:
+        kernel32.GlobalFree(hmem)
+        raise OSError("GlobalLock failed for CF_HDROP")
+    try:
+        ctypes.memmove(ptr, payload, len(payload))
+    finally:
+        kernel32.GlobalUnlock(hmem)
+    win32clipboard.EmptyClipboard()
+    res = user32.SetClipboardData(win32con.CF_HDROP, hmem)
+    if not res:
+        kernel32.GlobalFree(hmem)
+        raise OSError("SetClipboardData(CF_HDROP) failed")
+
+
+def _clipboard_op(mode: str = "info", text: str | None = None, paths: list[str] | None = None) -> dict[str, Any]:
+    resolved_files: list[str] = []
+    if mode == "set_files":
+        if not isinstance(paths, (list, tuple)) or not (1 <= len(paths) <= 10):
+            return {"ok": False, "error": "clipboard set_files requires 1..10 local file paths"}
+        for raw_p in paths:
+            rp, err = _resolve_validated_local_path(str(raw_p))
+            if err is not None or rp is None:
+                return {"ok": False, "error": err or f"Invalid file path: {raw_p!r}"}
+            if not rp.exists() or not rp.is_file():
+                return {"ok": False, "error": f"File not found or not a regular file: {rp}"}
+            resolved_files.append(str(rp))
     for _ in range(8):
         try:
             win32clipboard.OpenClipboard()
@@ -3482,6 +3763,15 @@ def _clipboard_op(mode: str = "info", text: str | None = None) -> dict[str, Any]
                 "owner_hwnd": int(user32.GetClipboardOwner() or 0),
                 "len": len(text or ""),
             }
+        if mode == "set_files":
+            _clipboard_set_hdrop(resolved_files)
+            return {
+                "ok": True,
+                "seq": int(user32.GetClipboardSequenceNumber()),
+                "owner_hwnd": int(user32.GetClipboardOwner() or 0),
+                "files": resolved_files,
+                "count": len(resolved_files),
+            }
         fmts, fmt, html_fmt = [], 0, None
         while True:
             fmt = win32clipboard.EnumClipboardFormats(fmt)
@@ -3508,6 +3798,14 @@ def _clipboard_op(mode: str = "info", text: str | None = None) -> dict[str, Any]
                 if has_figmeta:
                     figmeta_sha256 = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
         txt = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)[:160] if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT) else None
+        has_files = bool(win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP))
+        file_count = 0
+        if has_files:
+            try:
+                fl = win32clipboard.GetClipboardData(win32con.CF_HDROP)
+                file_count = len(fl) if fl else 0
+            except Exception:
+                file_count = 0
         # Capture sequence number & owner AFTER reading formats (handles Windows delayed rendering cleanly)
         seq_after = int(user32.GetClipboardSequenceNumber())
         owner_hwnd = int(user32.GetClipboardOwner() or 0)
@@ -3520,6 +3818,8 @@ def _clipboard_op(mode: str = "info", text: str | None = None) -> dict[str, Any]
             "has_figmeta": has_figmeta,
             "html_len": html_len,
             "figmeta_sha256": figmeta_sha256,
+            "has_files": has_files,
+            "file_count": file_count,
             "text_preview": txt,
         }
     finally:
@@ -3811,7 +4111,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _check_security(self, require_token: bool) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
-        if host and host not in ALLOWED_HOSTS:
+        if (self.request_version == "HTTP/1.1" and not host) or (host and host not in ALLOWED_HOSTS):
             self._reply({"ok": False, "error": "forbidden host"}, 403)
             return False
         if self.headers.get("Origin"):
@@ -3837,27 +4137,41 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if clean_path == "/health":
             lease_owner = None
             lease_rem = 0.0
+            ov_snap: dict[str, Any] = {
+                "hooks_ok": False, "hooks_active": False, "control_owner": None,
+                "user_paused": False, "pause_id": None, "phase": None, "text": None, "hud_operator": None,
+            }
             if OVERLAY:
                 with OVERLAY.lock:
                     OVERLAY._prune_lease_locked()
                     lease_owner = OVERLAY.lease_owner
                     lease_rem = round(max(0.0, OVERLAY.lease_expires_at - time.monotonic()), 2) if OVERLAY.lease_id else 0.0
+                    ov_snap = {
+                        "hooks_ok": OVERLAY.hooks_ok,
+                        "hooks_active": OVERLAY.hooks_active,
+                        "control_owner": OVERLAY.control_owner,
+                        "user_paused": OVERLAY.user_paused,
+                        "pause_id": OVERLAY.pause_id,
+                        "phase": OVERLAY.phase,
+                        "text": OVERLAY.text,
+                        "hud_operator": OVERLAY.hud_operator,
+                    }
             uia_h = UIA.health() if UIA else {"uia_ready": False, "uia_ok": False, "uia_error": "not initialized", "uia_snapshots": 0}
             tok_hdr = (self.headers.get("X-FastDesktop-Token") or "").strip()
             is_authed = bool(API_TOKEN and tok_hdr and secrets.compare_digest(tok_hdr, API_TOKEN))
             health_payload: dict[str, Any] = {
                 "ok": True,
                 "version": VERSION,
+                "session_id": _SESSION_ID,
                 "pid": os.getpid(),
                 "dpi_aware": DPI_AWARENESS_OK,
                 "dpi_mode": DPI_AWARENESS_MODE,
-                "hooks_ok": OVERLAY.hooks_ok if OVERLAY else False,
-                "hooks_active": OVERLAY.hooks_active if OVERLAY else False,
-                "busy": (OVERLAY.control_owner is not None or lease_owner is not None) if OVERLAY else False,
-                "user_paused": OVERLAY.user_paused if OVERLAY else False,
-                "pause_id": OVERLAY.pause_id if OVERLAY else None,
+                "hooks_ok": ov_snap["hooks_ok"],
+                "hooks_active": ov_snap["hooks_active"],
+                "busy": (ov_snap["control_owner"] is not None or lease_owner is not None),
+                "user_paused": ov_snap["user_paused"],
                 "lease_expires_in_sec": lease_rem,
-                "hud_phase": OVERLAY.phase if OVERLAY else None,
+                "hud_phase": ov_snap["phase"],
                 **uia_h,
             }
             qs = urllib.parse.parse_qs(parsed_url.query)
@@ -3865,10 +4179,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if challenge and len(challenge) <= 128 and API_TOKEN:
                 health_payload["challenge_hmac"] = _compute_health_hmac(API_TOKEN, challenge)
             if is_authed:
-                health_payload["owner"] = (OVERLAY.control_owner or lease_owner) if OVERLAY else None
+                health_payload["pause_id"] = ov_snap["pause_id"]
+                health_payload["owner"] = ov_snap["control_owner"] or lease_owner
                 health_payload["lease_owner"] = lease_owner
-                health_payload["hud_text"] = OVERLAY.text if OVERLAY else None
-                health_payload["hud_operator"] = OVERLAY.hud_operator if OVERLAY else None
+                health_payload["hud_text"] = ov_snap["text"]
+                health_payload["hud_operator"] = ov_snap["hud_operator"]
             self._reply(health_payload)
             return
         if clean_path == "/displays":
@@ -3904,7 +4219,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if clean_path.startswith("/system/jobs/"):
             jid = clean_path[len("/system/jobs/"):].strip()
             with _SYSTEM_JOBS_LOCK:
-                job = _SYSTEM_JOBS.get(jid)
+                raw_job = _SYSTEM_JOBS.get(jid)
+                job = copy.deepcopy(raw_job) if raw_job is not None else None
             if not job:
                 self._reply({"ok": False, "error": f"job {jid!r} not found"}, 404)
                 return
@@ -3932,11 +4248,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if len(raw_body) != length:
                 self._reply({"ok": False, "error": "incomplete request body"}, 400)
                 return
-            parsed = json.loads(raw_body.decode("utf-8")) if length else {}
+            def _reject_non_finite(val: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+            parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_non_finite) if length else {}
         except UnicodeDecodeError as ude:
             self._reply({"ok": False, "error": f"invalid UTF-8 body: {ude}"}, 400)
             return
-        except json.JSONDecodeError as jde:
+        except (json.JSONDecodeError, ValueError) as jde:
             self._reply({"ok": False, "error": f"invalid JSON body: {jde}"}, 400)
             return
         except socket.timeout:
@@ -3948,15 +4266,23 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         payload: dict[str, Any] = parsed
         _REQUEST_OPERATOR.value = payload.get("operator")
 
-        # Extend socket write timeout for legitimately long operations after body is read
-        if self.path in ("/batch", "/system_run"):
+        # Extend socket write timeout for legitimately long operations after body is read (restored in finally)
+        timeout_changed = False
+        if self.path == "/batch":
             self.connection.settimeout(100.0)
+            timeout_changed = True
+        elif self.path == "/system_run":
+            self.connection.settimeout(120.0)
+            timeout_changed = True
         elif self.path == "/recipe":
             self.connection.settimeout(600.0)
+            timeout_changed = True
         elif self.path == "/ui_inspect":
             self.connection.settimeout(35.0)
+            timeout_changed = True
         elif self.path == "/guide":
             self.connection.settimeout(20.0)
+            timeout_changed = True
 
         try:
             if self.path == "/hud":
@@ -3977,6 +4303,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         quality=int(payload.get("quality", 58)),
                         inline=_parse_bool(payload.get("inline"), False),
                     )
+                except PermissionError as pe:
+                    self._reply({"ok": False, "error": str(pe)}, 403)
+                    return
                 except ValueError as ve:
                     self._reply({"ok": False, "error": str(ve)}, 400)
                     return
@@ -4032,6 +4361,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     self._reply({"ok": False, "error": "busy", "owner": cur_owner}, 409)
                     return
                 try:
+                    if OVERLAY.user_paused:
+                        self._reply(OVERLAY.pause_reply_dict(), 423)
+                        return
                     res = _folder_open(str(payload.get("path", "")), select=bool(payload.get("select", False)))
                     self._reply(res, 200 if res.get("ok") else 400)
                 finally:
@@ -4137,16 +4469,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 try:
                     if use_esc_control:
                         # v7.3: arm physical-Esc watcher (no mouse shield) so Esc aborts mid-plan, not only at entry
-                        sys_label = str(payload.get("preset") or f"{len(plan.steps)} шагов")
-                        esc_started = OVERLAY.begin_control(_monitor_bounds(None), shield=False, status_text=f"Пульт ОС · {sys_label[:40]} (Esc — стоп)")
-                        if not esc_started and OVERLAY.user_paused:
-                            with _SYSTEM_JOBS_LOCK:
-                                _SYSTEM_JOBS.pop(job_id, None)
-                                if reserved_idem and _SYSTEM_IDEMPOTENCY.get(idem_key) == job_id:
-                                    _SYSTEM_IDEMPOTENCY.pop(idem_key, None)
+                        sys_label = str(payload.get("preset") or _hud_text(f"{len(plan.steps)} шагов", f"{len(plan.steps)} steps"))
+                        esc_started = OVERLAY.begin_control(
+                            _monitor_bounds(None),
+                            shield=False,
+                            status_text=_hud_text(f"Пульт ОС · {sys_label[:40]} (Esc — стоп)", f"System control · {sys_label[:40]} (Esc to stop)"),
+                        )
+                        if not esc_started:
+                            _release_failed_reservation()
                             OVERLAY.release_control()
                             acquired_lock = False
-                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                            if OVERLAY.user_paused:
+                                self._reply(OVERLAY.pause_reply_dict(), 423)
+                            else:
+                                self._reply({"ok": False, "error": "Failed to install safety hooks (Esc) for system_run"}, 500)
                             return
                     res_sys = system_ops.execute_system_plan(
                         plan,
@@ -4182,6 +4518,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     code_r, res_r = _handle_recipe(payload)
                 except (TypeError, ValueError) as ve:
                     code_r, res_r = 400, {"ok": False, "error": str(ve)}
+                except RuntimeError as re_err:
+                    code_r, res_r = 500, {"ok": False, "error": str(re_err)}
                 self._reply(res_r, code_r)
             elif self.path == "/guide":
                 try:
@@ -4193,9 +4531,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._reply(res_g, code_g)
             elif self.path == "/clipboard":
                 cb_mode = str(payload.get("mode", "info"))
-                if cb_mode == "set":
+                cb_paths = payload.get("paths")
+                if cb_mode in ("set", "set_files"):
+                    if OVERLAY.user_paused:
+                        self._reply(OVERLAY.pause_reply_dict(), 423)
+                        return
                     got, cur_owner = OVERLAY.acquire_control(
-                        "clipboard:set",
+                        f"clipboard:{cb_mode}",
                         wait_sec=float(payload.get("wait_lock_sec", 1.5)),
                         lease_id=payload.get("lease_id"),
                     )
@@ -4203,12 +4545,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         self._reply({"ok": False, "error": "busy", "owner": cur_owner}, 409)
                         return
                     try:
-                        self._reply(_clipboard_op(cb_mode, payload.get("text")))
+                        if OVERLAY.user_paused:
+                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                            return
+                        res_cb = _clipboard_op(cb_mode, payload.get("text"), paths=cb_paths)
+                        self._reply(res_cb, 200 if res_cb.get("ok") else 400)
                     finally:
                         OVERLAY.release_control()
                 else:
                     self._reply(_clipboard_op(cb_mode, payload.get("text")))
             elif self.path == "/preview":
+                if OVERLAY.user_paused:
+                    self._reply(OVERLAY.pause_reply_dict(), 423)
+                    return
                 owner = str(payload.get("owner") or "preview")
                 got, cur_owner = OVERLAY.acquire_control(
                     owner,
@@ -4219,12 +4568,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     self._reply({"ok": False, "error": "busy", "owner": cur_owner}, 409)
                     return
                 try:
+                    if OVERLAY.user_paused:
+                        self._reply(OVERLAY.pause_reply_dict(), 423)
+                        return
                     sec = max(0.5, min(float(payload.get("sec", 3.5)), 15.0))
                     bounds = _monitor_bounds(payload.get("display"))
                     px = int(payload.get("phantom_x", bounds[0] + (bounds[2] - bounds[0]) // 2))
                     py = int(payload.get("phantom_y", bounds[1] + (bounds[3] - bounds[1]) // 2))
-                    if not OVERLAY.begin_control(bounds, shield=_parse_bool(payload.get("shield"), True), status_text=str(payload.get("text", "Проверка рамки, щита мыши и фантомного курсора"))):
-                        self._reply({"ok": False, "error": "Failed to install safety hooks (Esc/shield)"}, 500)
+                    default_prev_txt = _hud_text("Проверка рамки, щита мыши и фантомного курсора", "Previewing border, mouse shield, and phantom cursor")
+                    if not OVERLAY.begin_control(bounds, shield=_parse_bool(payload.get("shield"), True), status_text=str(payload.get("text", default_prev_txt))):
+                        if OVERLAY.user_paused:
+                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                        else:
+                            self._reply({"ok": False, "error": "Failed to install safety hooks (Esc/shield)"}, 500)
                         return
                     try:
                         OVERLAY.set_phantom(px, py, clicked=True, hold_sec=sec + 0.5)
@@ -4234,7 +4590,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     finally:
                         blocked = OVERLAY.end_control()
                     if not aborted:
-                        OVERLAY.set_hud("done", f"Проверка завершена (защищено касаний мыши: {blocked})", hold_sec=4.0)
+                        OVERLAY.set_hud(
+                            "done",
+                            _hud_text(f"Проверка завершена (защищено касаний мыши: {blocked})", f"Preview complete (blocked mouse events: {blocked})"),
+                            hold_sec=4.0,
+                        )
+                    if aborted and OVERLAY.user_paused:
+                        self._reply(OVERLAY.pause_reply_dict(), 423)
+                        return
                     self._reply({"ok": not aborted, "aborted": reason, "blocked_user_mouse_events": blocked, "elapsed_ms": int((time.monotonic() - t0) * 1000)})
                 finally:
                     OVERLAY.release_control()
@@ -4258,7 +4621,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 if op == "screenshot":
                     title = match["title"][:36]
                     OVERLAY.set_hud("tool", _hud_text(f"Снимок окна «{title}»", f"Capture window “{title}”"), hold_sec=10.0)
-                    ok, jpg, meta = _capture_window_occluded(match["hwnd"], payload.get("max_width", 960), int(payload.get("quality", 62)), _parse_bool(payload.get("inline"), False))
+                    try:
+                        ok, jpg, meta = _capture_window_occluded(match["hwnd"], payload.get("max_width", 960), int(payload.get("quality", 62)), _parse_bool(payload.get("inline"), False))
+                    except PermissionError as pe:
+                        self._reply({"ok": False, "error": str(pe)}, 403)
+                        return
+                    except ValueError as ve:
+                        self._reply({"ok": False, "error": str(ve)}, 400)
+                        return
                     if not ok:
                         self._reply({"ok": False, "error": "PrintWindow failed", "meta": meta})
                         return
@@ -4279,6 +4649,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         self._reply({"ok": False, "error": "busy", "owner": cur_owner}, 409)
                         return
                     try:
+                        if OVERLAY.user_paused:
+                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                            return
                         q_hwnd = int(match["hwnd"])
                         if not win32gui.IsWindow(q_hwnd):
                             self._reply({"ok": False, "error": f"Window hwnd={q_hwnd} no longer exists"}, 404)
@@ -4289,6 +4662,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             return
                         title = live_q_title[:32]
                         OVERLAY.set_hud("tool", _hud_text(f"Фоновое нажатие в «{title}»", f"Background click in “{title}”"), hold_sec=10.0)
+                        if OVERLAY.user_paused or OVERLAY.abort_event.is_set():
+                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                            return
                         res = _quiet_click_hwnd(OVERLAY, q_hwnd, int(payload["x"]), int(payload["y"]), str(payload.get("button", "left")))
                         self._reply(res)
                     finally:
@@ -4606,7 +4982,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             if isinstance(uia_exc, uia_engine.UiaBlockedError):
                                 self._reply({"ok": False, "error": str(uia_exc), "window": match}, 403)
                                 return
-                            if isinstance(uia_exc, uia_engine.UiaError):
+                            elif isinstance(uia_exc, uia_engine.UiaError):
                                 # v7.1: Auto-fallback to grid_only snapshot if a starting 3D game throws transient COMError!
                                 if shot_mode == "always" and raw_img is not None and capture_ok and ("comerror" in str(uia_exc).lower() or "timed out" in str(uia_exc).lower()):
                                     try:
@@ -4627,7 +5003,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                 else:
                                     self._reply({"ok": False, "error": str(uia_exc), "window": match}, 400)
                                     return
-                            raise uia_exc
+                            else:
+                                raise uia_exc
 
                         if cap_thread is not None and insp is not None:
                             # Sync snapshot capture_rect/grid with actual captured frame (or disable grid if capture failed)
@@ -4769,6 +5146,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         })
                         max_w = payload.get("max_width", 1280)
                         max_w_int = int(max_w) if max_w is not None else None
+                        if max_w_int is not None and max_w_int <= 0:
+                            self._reply({"ok": False, "error": f"max_width must be > 0 (got {max_w_int})"}, 400)
+                            return
                         w0, h0 = work_base.size
                         work_img = work_base
                         scale = 1.0
@@ -4915,9 +5295,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     batch_orig_cursor: tuple[int, int] | None = _get_cursor() if restore_cursor else None
                     batch_orig_fg: int = int(win32gui.GetForegroundWindow() or 0) if restore_focus else 0
                     cursor_moved_by_batch = False
+                    last_cursor_op: str | None = None
                     used_relative_3d_mouse = False
+                    is_recipe_replay = bool(payload.get("_recipe_replay"))
+                    password_steps: set[int] = set()
                     held = _HeldInputTracker()
-                    burst_workers: list[_BurstCaptureWorker] = []
+                    burst_workers: list[tuple[int, _BurstCaptureWorker]] = []
                     burst_results: list[dict[str, Any]] = []
                     in_batch_shot: dict[str, Any] | None = None
                     release_errors: list[str] = []
@@ -4955,7 +5338,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             return ""
 
                     if not OVERLAY.begin_control(bounds, shield=shield, status_text=desc):
-                        self._reply({"ok": False, "error": "Failed to install safety hooks (Esc/shield)"}, 500)
+                        if OVERLAY.user_paused:
+                            self._reply(OVERLAY.pause_reply_dict(), 423)
+                        else:
+                            self._reply({"ok": False, "error": "Failed to install safety hooks (Esc/shield)"}, 500)
                         return
                     try:
                         cur_step_idx: int | None = None
@@ -5031,8 +5417,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     title_sub=act.get("title"),
                                     hwnd=act.get("hwnd"),
                                     match_mode=str(act.get("match_mode", "substring")),
+                                    process=act.get("process"),
+                                    strict_unique=is_recipe_replay,
                                 )
-                                log.append(f"{idx}:focus({act.get('title') or act.get('hwnd')})->{r.get('ok')} hwnd={r.get('hwnd')} active={r.get('active_title')!r}")
+                                log.append(f"{idx}:focus({act.get('title') or act.get('process') or act.get('hwnd')})->{r.get('ok')} hwnd={r.get('hwnd')} active={r.get('active_title')!r}")
                                 if not r.get("ok"):
                                     aborted = r.get("error") or f"focus failed (active={r.get('active_title')!r})"
                                     break
@@ -5042,17 +5430,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                 if act.get("hwnd") is not None:
                                     ok = (int(fg) == int(act["hwnd"]))
                                 else:
-                                    try:
-                                        ok = _title_matches(cur_t, str(act["title"]), str(act.get("match_mode", "substring")))
-                                    except WindowMatchError as wme:
-                                        aborted = str(wme)
-                                        break
+                                    ok = True
+                                    if act.get("process"):
+                                        fg_proc, _ = _proc_name_for_hwnd(int(fg))
+                                        want_p = _normalize_title_loose(str(act["process"]))
+                                        if want_p.endswith("exe") and str(act["process"]).strip().lower().endswith(".exe"):
+                                            want_p = _normalize_title_loose(str(act["process"]).strip()[:-4])
+                                        ok = (_normalize_title_loose(fg_proc) == want_p)
+                                    if ok and act.get("title"):
+                                        try:
+                                            ok = _title_matches(cur_t, str(act["title"]), str(act.get("match_mode", "substring")))
+                                        except WindowMatchError as wme:
+                                            aborted = str(wme)
+                                            break
                                 log.append(f"{idx}:assert_window->{ok} active={cur_t!r}")
                                 if not ok:
                                     aborted = f"assert_window failed: got {cur_t!r}"
                                     break
                             elif op == "open_uri":
                                 uri = str(act["uri"])
+                                uri_err = _validate_open_uri(uri)
+                                if uri_err:
+                                    aborted = f"BLOCKED: {uri_err}"
+                                    break
                                 if _is_forbidden_tracker(uri):
                                     aborted = "BLOCKED: read-only tracker URI is forbidden"
                                     break
@@ -5075,6 +5475,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                 log.append(f"{idx}:launch({cmd[0][:40]} args={len(cmd)-1})")
                             elif op == "wait_window":
                                 w_title = act.get("title")
+                                w_proc = act.get("process")
                                 w_hwnd = int(act["hwnd"]) if act.get("hwnd") is not None else None
                                 w_state = str(act.get("state", "foreground")).strip().lower()
                                 try:
@@ -5096,14 +5497,23 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                             if fg_h == w_hwnd:
                                                 matched = True
                                                 break
-                                        elif w_title and _title_matches(cur_t, str(w_title), w_mode):
-                                            matched = True
-                                            break
+                                        else:
+                                            proc_ok = True
+                                            if w_proc:
+                                                fg_p, _ = _proc_name_for_hwnd(fg_h)
+                                                want_p = _normalize_title_loose(str(w_proc))
+                                                if want_p.endswith("exe") and str(w_proc).strip().lower().endswith(".exe"):
+                                                    want_p = _normalize_title_loose(str(w_proc).strip()[:-4])
+                                                proc_ok = (_normalize_title_loose(fg_p) == want_p)
+                                            title_ok = (not w_title) or _title_matches(cur_t, str(w_title), w_mode)
+                                            if proc_ok and title_ok and (w_proc or w_title):
+                                                matched = True
+                                                break
                                     elif w_state == "exists":
                                         if w_hwnd is not None:
                                             m_ex = _inspect_hwnd_direct(w_hwnd)
                                         else:
-                                            m_ex = _find_window(title_sub=str(w_title), match_mode=w_mode)
+                                            m_ex = _find_window(title_sub=w_title, match_mode=w_mode, process=w_proc)
                                         if m_ex is not None and not m_ex.get("cloaked"):
                                             cur_t = m_ex.get("title", "")
                                             matched = True
@@ -5115,7 +5525,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                             still_open = bool(win32gui.IsWindow(w_hwnd))
                                             cur_t = _get_window_text(w_hwnd) if still_open else ""
                                         else:
-                                            m_ex = _find_window(title_sub=str(w_title), match_mode=w_mode)
+                                            m_ex = _find_window(title_sub=w_title, match_mode=w_mode, process=w_proc)
                                             still_open = (m_ex is not None and not m_ex.get("cloaked"))
                                             cur_t = m_ex.get("title", "") if m_ex else ""
                                         if not still_open:
@@ -5124,7 +5534,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     if time.monotonic() - ts >= to:
                                         break
                                     time.sleep(0.025)
-                                label = w_title if w_title else f"hwnd={w_hwnd}"
+                                label = w_title or w_proc or f"hwnd={w_hwnd}"
                                 log.append(f"{idx}:wait_window({label},{w_mode},state={w_state})->{matched} ({int((time.monotonic()-ts)*1000)}ms)")
                                 if aborted or not matched:
                                     aborted = aborted or f"wait_window({w_state}) timed out (last={cur_t!r})"
@@ -5256,6 +5666,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             elif op == "phantom_move" or op == "move":
                                 OVERLAY.set_phantom(int(act["x"]), int(act["y"]), clicked=False, hold_sec=3.5)
                                 if op == "move":
+                                    cursor_moved_by_batch = True
+                                    last_cursor_op = "move"
                                     _move_physical_cursor(int(act["x"]), int(act["y"]))
                                 log.append(f"{idx}:{op}({act['x']},{act['y']})")
                             elif op == "scroll":
@@ -5435,7 +5847,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                 if aborted is not None:
                                     break
                             elif op == "burst_capture":
-                                out_p, p_err = _validate_local_fs_path(str(act["dir"]))
+                                out_p, p_err = _resolve_validated_local_path(str(act["dir"]))
                                 if p_err or out_p is None:
                                     aborted = f"burst_capture invalid dir: {p_err}"
                                     break
@@ -5444,6 +5856,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     b_rect = (br[0], br[1], br[2], br[3])
                                 elif act.get("hwnd") is not None:
                                     bh = int(act["hwnd"])
+                                    if not win32gui.IsWindow(bh):
+                                        aborted = f"burst_capture window hwnd={bh} not found"
+                                        break
                                     b_rect = tuple(int(v) for v in win32gui.GetWindowRect(bh))
                                 else:
                                     b_rect = _monitor_bounds(act.get("display"))
@@ -5463,7 +5878,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     abort_event=OVERLAY.abort_event,
                                 )
                                 bw.start_and_wait_ready()
-                                burst_workers.append(bw)
+                                burst_workers.append((idx, bw))
                                 log.append(f"{idx}:burst_capture(started count={bw.count} @{int(bw.interval_sec*1000)}ms)")
                             elif op == "type":
                                 trk_err = _check_foreground_not_tracker()
@@ -5502,18 +5917,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     aborted = f"{op}: UIA engine not initialized"
                                     break
                                 ui_hwnd: int | None = None
-                                if act.get("hwnd") is not None or act.get("title"):
+                                if act.get("hwnd") is not None or act.get("title") or act.get("process"):
                                     try:
                                         m_ui = _find_window(
                                             title_sub=act.get("title"),
                                             hwnd=act.get("hwnd"),
                                             match_mode=str(act.get("match_mode", "substring")),
+                                            process=act.get("process"),
+                                            strict_unique=is_recipe_replay,
                                         )
                                     except WindowMatchError as wme:
                                         aborted = str(wme)
                                         break
                                     if not m_ui:
-                                        aborted = f"{op} window not found: {act.get('title') or act.get('hwnd')!r}"
+                                        aborted = f"{op} window not found: {act.get('title') or act.get('process') or act.get('hwnd')!r}"
                                         break
                                     if _is_forbidden_tracker(m_ui["title"]):
                                         aborted = "BLOCKED: read-only tracker window is forbidden"
@@ -5702,10 +6119,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                         cursor_moved_by_batch = True
                                         step_side_effect_started = True
                                         if op == "hover_ui":
+                                            last_cursor_op = "hover_ui"
                                             OVERLAY.set_phantom(tx, ty, clicked=False, hold_sec=3.5)
                                             _move_physical_cursor(tx, ty)
                                             log.append(f"{idx}:hover_ui({tgt.get('label')}@{tx},{ty})")
                                         else:
+                                            last_cursor_op = "scroll_ui"
                                             s_dy = int(act.get("dy", -3))
                                             s_dx = int(act.get("dx", 0))
                                             _atomic_phantom_scroll(OVERLAY, tx, ty, dy=s_dy, dx=s_dx, restore_user_cursor=r_step)
@@ -5815,6 +6234,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                         )
                                         if res_tp.get("snapshot_id"):
                                             snap_id_val = res_tp["snapshot_id"]
+                                        if res_tp.get("is_password"):
+                                            password_steps.add(idx)
                                         if do_verify_val and res_tp.get("is_password"):
                                             aborted = "type_ui(verify_value=True) refused on password field"
                                             break
@@ -6014,8 +6435,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                     break
                                 wu_to = 0.0 if op == "assert_ui" else min(max(0.0, float(act.get("timeout", 4.0))), max(0.0, rem_batch - 0.5))
                                 wu_deadline = time.monotonic() + wu_to
+                                wu_expect = str(act.get("expect", "exists")).strip().lower()
                                 wu_hwnd: int | None = None
-                                if act.get("hwnd") is not None or act.get("title"):
+                                wu_window_gone_ok = False
+                                if act.get("hwnd") is not None or act.get("title") or act.get("process"):
                                     m_wu = None
                                     while True:
                                         if OVERLAY.abort_event.is_set():
@@ -6027,6 +6450,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                                 title_sub=act.get("title"),
                                                 hwnd=act.get("hwnd"),
                                                 match_mode=str(act.get("match_mode", "substring")),
+                                                process=act.get("process"),
+                                                strict_unique=is_recipe_replay,
                                             )
                                         except WindowMatchError as wme:
                                             aborted = str(wme)
@@ -6034,13 +6459,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                             break
                                         if m_wu is not None:
                                             break
+                                        if wu_expect == "gone":
+                                            wu_window_gone_ok = True
+                                            break
                                         if time.monotonic() >= wu_deadline:
-                                            aborted = f"{op} window not found: {act.get('title') or act.get('hwnd')!r}"
+                                            aborted = f"{op} window not found: {act.get('title') or act.get('process') or act.get('hwnd')!r}"
                                             failed_step = idx
                                             break
                                         time.sleep(0.05)
                                     if aborted is not None:
                                         break
+                                    if wu_window_gone_ok:
+                                        log.append(f"{idx}:{op}({act.get('name') or act.get('automation_id') or 'window'})->ok (window gone)")
+                                        last_confirmed_step = idx
+                                        continue
                                     if _is_forbidden_tracker(m_wu["title"]):
                                         aborted = "BLOCKED: read-only tracker window is forbidden"
                                         failed_step = idx
@@ -6129,15 +6561,27 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             failed_step = cur_step_idx
                         outcome_unknown = True
                         log.append(f"INPUT_BLOCKED: {aborted}")
+                    except Exception as step_exc:
+                        aborted = f"{type(step_exc).__name__}: {step_exc}"
+                        if failed_step is None and cur_step_idx is not None:
+                            failed_step = cur_step_idx
+                        if step_side_effect_started:
+                            outcome_unknown = True
+                        log.append(f"STEP_ERROR: {aborted}")
                     finally:
                         # Always join/stop any background burst capture workers even on exception/abort!
-                        for bw in burst_workers:
+                        for bw_step, bw in burst_workers:
                             if aborted is not None or OVERLAY.abort_event.is_set():
                                 bw.stop()
                                 join_to = 2.0
                             else:
                                 join_to = min(max_dur, bw.count * bw.interval_sec + 5.0)
-                            burst_results.append(bw.join_result(timeout=join_to))
+                            br_res = bw.join_result(timeout=join_to)
+                            burst_results.append(br_res)
+                            if not br_res.get("completed") and aborted is None:
+                                aborted = br_res.get("error") or f"burst_capture incomplete ({br_res.get('count', 0)}/{br_res.get('expected_count', 0)} frames)"
+                                if failed_step is None:
+                                    failed_step = bw_step
                         final_rel_errs = held.release_all()
                         if final_rel_errs:
                             release_errors.extend(final_rel_errs)
@@ -6146,8 +6590,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             outcome_unknown = True
                             if held.has_held():
                                 OVERLAY.trip_system_pause("input_release_failed: stuck key/button")
-                        # Never restore cursor if user pressed Esc or if relative 3D camera movement was used!
-                        if restore_cursor and cursor_moved_by_batch and not used_relative_3d_mouse and not OVERLAY.user_paused and not OVERLAY.abort_event.is_set() and batch_orig_cursor is not None:
+                        # Never restore cursor if user pressed Esc, relative 3D mouse was used, or batch ended with hover_ui!
+                        if (
+                            restore_cursor and cursor_moved_by_batch and not used_relative_3d_mouse
+                            and last_cursor_op != "hover_ui"
+                            and not OVERLAY.user_paused and not OVERLAY.abort_event.is_set()
+                            and batch_orig_cursor is not None
+                        ):
                             try:
                                 _move_physical_cursor(batch_orig_cursor[0], batch_orig_cursor[1])
                             except Exception:
@@ -6175,13 +6624,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     elif not OVERLAY.user_paused:
                         OVERLAY.set_hud("aborted", aborted[:60], hold_sec=2.0, force=True)
 
+                    pause_st = OVERLAY.get_pause_state()
+                    is_paused_now = bool(pause_st["user_paused"])
+                    p_reason = str(pause_st.get("pause_reason") or "")
+                    pause_kind = ("user_esc" if ("esc" in p_reason.lower() or not p_reason) else "safety_pause") if is_paused_now else None
                     reply_obj: dict[str, Any] = {
-                        "ok": aborted is None and not release_errors,
+                        "ok": aborted is None and not release_errors and not is_paused_now,
                         "steps": log,
                         "aborted": aborted,
-                        "abort_kind": "user_esc" if OVERLAY.user_paused else None,
-                        "user_paused": OVERLAY.user_paused,
-                        "pause_id": OVERLAY.pause_id,
+                        "abort_kind": pause_kind,
+                        "user_paused": is_paused_now,
+                        "pause_id": pause_st["pause_id"],
                         "outcome_unknown": outcome_unknown,
                         "last_confirmed_step": last_confirmed_step,
                         "failed_step": failed_step,
@@ -6209,10 +6662,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         reply_obj["after"] = after_obj
                     if reply_obj["ok"] and not payload.get("_recipe_replay") and _parse_bool(payload.get("record"), True):
                         try:
-                            reply_obj["history_id"] = _record_successful_batch(actions, desc, reply_obj.get("active_window") or "")
+                            reply_obj["history_id"] = _record_successful_batch(
+                                actions, desc, reply_obj.get("active_window") or "", password_steps=password_steps
+                            )
                         except Exception:
                             pass
-                    self._reply(reply_obj)
+                    self._reply(reply_obj, 423 if is_paused_now else 200)
                 finally:
                     OVERLAY.release_control()
             elif self.path == "/shutdown":
@@ -6247,6 +6702,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._reply({"ok": False, "error": "unknown endpoint"}, 404)
         except Exception as exc:
             self._reply({"ok": False, "error": str(exc)}, 500)
+        finally:
+            if timeout_changed:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
 
 
 # ==============================================================================
@@ -6255,10 +6716,41 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 _COND_UI_SELECTORS = ("name", "automation_id", "control_type")
 
 
+_SAFE_OPEN_URI_SCHEMES = frozenset({"http", "https", "mailto", "tg"})
+_SAFE_TG_ACTIONS = frozenset({"resolve", "openmessage", "privatepost", "msg_url"})
+
+
+def _validate_open_uri(raw: str) -> str | None:
+    """Allow only safe explicit URI schemes; block UNC paths, file://, and bare local executables."""
+    s = str(raw or "").strip()
+    if not s:
+        return "open_uri requires a non-empty URI"
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        return "open_uri contains forbidden control characters"
+    if s.startswith("\\\\") or s.startswith("//"):
+        return "open_uri blocks UNC/network paths"
+    parsed = urllib.parse.urlsplit(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _SAFE_OPEN_URI_SCHEMES:
+        return f"open_uri scheme {scheme!r} is forbidden (allowed: http, https, mailto, tg)"
+    if scheme in ("http", "https") and not parsed.netloc:
+        return f"open_uri {scheme} URI requires a host"
+    if scheme == "tg":
+        action = (parsed.netloc or "").strip().lower()
+        if action not in _SAFE_TG_ACTIONS:
+            return f"open_uri tg://{action} is forbidden (allowed actions: {', '.join(sorted(_SAFE_TG_ACTIONS))})"
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        if action == "resolve" and not (qs.get("domain") or qs.get("phone")):
+            return "open_uri tg://resolve requires non-empty domain or phone query parameter"
+        if action == "privatepost" and not (qs.get("channel") and qs.get("post")):
+            return "open_uri tg://privatepost requires channel and post query parameters"
+    return None
+
+
 def _validate_condition(cond: Any, where: str) -> str | None:
     if not isinstance(cond, dict):
         return f"{where} must be an object"
-    if cond.get("window") is not None or cond.get("window_hwnd") is not None:
+    if cond.get("window") is not None or cond.get("window_hwnd") is not None or (cond.get("process") is not None and "state" in cond):
         st = str(cond.get("state", "exists")).strip().lower()
         if st not in ("exists", "gone", "foreground"):
             return f"{where}: window state must be exists|gone|foreground"
@@ -6280,6 +6772,8 @@ def _validate_condition(cond: Any, where: str) -> str | None:
         return f"{where}: toggle must be on|off|indeterminate"
     if cond.get("hwnd") is not None:
         int(cond["hwnd"])
+    if cond.get("match_mode") is not None:
+        _validate_match_mode(str(cond["match_mode"]))
     int(cond.get("index", 0))
     return None
 
@@ -6287,13 +6781,14 @@ def _validate_condition(cond: Any, where: str) -> str | None:
 def _eval_condition(cond: dict[str, Any]) -> tuple[bool, str]:
     """Instant (timeout=0) evaluation of a UI/window condition. Never raises; unknown -> (False, reason)."""
     label = str(cond.get("label") or "")[:60]
-    if cond.get("window") is not None or cond.get("window_hwnd") is not None:
+    if cond.get("window") is not None or cond.get("window_hwnd") is not None or (cond.get("process") is not None and "state" in cond):
         st = str(cond.get("state", "exists")).strip().lower()
         try:
             m = _find_window(
                 title_sub=cond.get("window"),
                 hwnd=cond.get("window_hwnd"),
                 match_mode=str(cond.get("match_mode", "substring")),
+                process=cond.get("process"),
             )
         except WindowMatchError:
             m = None
@@ -6303,14 +6798,19 @@ def _eval_condition(cond: dict[str, Any]) -> tuple[bool, str]:
             hit = m is None
         else:
             hit = m is not None and int(win32gui.GetForegroundWindow() or 0) == int(m["hwnd"])
-        return hit, label or f"window {cond.get('window') or cond.get('window_hwnd')} {st}"
+        return hit, label or f"window {cond.get('window') or cond.get('process') or cond.get('window_hwnd')} {st}"
     if UIA is None:
         return False, "uia_unavailable"
     exp = str(cond.get("expect", "exists")).strip().lower()
     c_hwnd: int | None = None
-    if cond.get("hwnd") is not None or cond.get("title"):
+    if cond.get("hwnd") is not None or cond.get("title") or cond.get("process"):
         try:
-            m = _find_window(title_sub=cond.get("title"), hwnd=cond.get("hwnd"), match_mode=str(cond.get("match_mode", "substring")))
+            m = _find_window(
+                title_sub=cond.get("title"),
+                hwnd=cond.get("hwnd"),
+                match_mode=str(cond.get("match_mode", "substring")),
+                process=cond.get("process"),
+            )
         except WindowMatchError:
             m = None
         if m is None:
@@ -6440,7 +6940,7 @@ def _run_inspect_after(spec: Any) -> dict[str, Any]:
             interactive_only=_parse_bool(opts.get("interactive_only"), True),
             include_offscreen=False,
             max_elements=max(5, min(int(opts.get("max_elements", 60)), 200)),
-            max_depth=int(opts.get("max_depth", 12)),
+            max_depth=int(opts.get("max_depth", 18)),
             filter_text=opts.get("filter_text"),
             control_types=opts.get("control_types"),
             grid_fallback="never",
@@ -6486,16 +6986,23 @@ _BATCH_HISTORY_SEQ = 0
 _RECIPES = recipes_mod.RecipeStore(STATE_DIR / "recipes.json")
 
 
-def _record_successful_batch(actions: list[dict[str, Any]], description: str, active_title: str) -> int | None:
+def _record_successful_batch(
+    actions: list[dict[str, Any]],
+    description: str,
+    active_title: str,
+    password_steps: set[int] | None = None,
+) -> int | None:
     global _BATCH_HISTORY_SEQ
     if UIA is None:
         describe = lambda refs: {}  # noqa: E731
     else:
         describe = UIA.describe_marks
     try:
-        compiled, fragile = recipes_mod.compile_actions(actions, describe, lambda h: _proc_name_for_hwnd(int(h))[0])
+        compiled, fragile = recipes_mod.compile_actions(
+            actions, describe, lambda h: _proc_name_for_hwnd(int(h))[0], password_steps=password_steps
+        )
     except Exception as exc:  # noqa: BLE001 - recording must never break a successful batch reply
-        compiled, fragile = [dict(a) for a in actions], [f"compile_error: {exc}"]
+        compiled, fragile = [recipes_mod._strip_secret_fields(dict(a)) if isinstance(a, dict) else a for a in actions], [f"compile_error: {exc}"]
     with _BATCH_HISTORY_LOCK:
         _BATCH_HISTORY_SEQ += 1
         _BATCH_HISTORY.append({
@@ -6510,24 +7017,35 @@ def _record_successful_batch(actions: list[dict[str, Any]], description: str, ac
 
 
 def _internal_batch_call(body: dict[str, Any], timeout: float = 95.0) -> tuple[int, dict[str, Any]]:
-    """Replay through the SAME authenticated /batch path (all validation, Esc, shield and tracker guards apply)."""
+    """Replay directly over loopback HTTPConnection (bypasses system/env HTTP_PROXY so API_TOKEN never leaves localhost)."""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{HTTP_PORT}/batch",
-        data=data,
-        headers={"Content-Type": "application/json; charset=utf-8", "X-FastDesktop-Token": API_TOKEN},
-        method="POST",
-    )
+    conn = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as he:
+        conn.request(
+            "POST",
+            "/batch",
+            body=data,
+            headers={
+                "Host": f"127.0.0.1:{HTTP_PORT}",
+                "Content-Type": "application/json; charset=utf-8",
+                "X-FastDesktop-Token": API_TOKEN,
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
         try:
-            return int(he.code), json.loads(he.read().decode("utf-8"))
+            parsed = json.loads(raw)
         except Exception:
-            return int(he.code), {"ok": False, "error": f"HTTP {he.code}"}
+            parsed = {"ok": False, "error": f"HTTP {resp.status}: {raw[:200]}"}
+        return int(resp.status), parsed
     except Exception as exc:  # noqa: BLE001
         return 599, {"ok": False, "error": str(exc), "outcome_unknown": True}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _handle_recipe(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -6570,6 +7088,12 @@ def _handle_recipe(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             for bi, h in enumerate(picked):
                 batches_in.append({"description": h["description"], "actions": copy.deepcopy(h["actions"])})
                 fragile_all.extend(f"batch {bi}: {f}" for f in h["fragile"])
+        if recipes_mod.has_password_block(fragile_all):
+            return 400, {
+                "ok": False,
+                "error": "recipe contains password field interaction; password steps are never stored in recipes even with allow_fragile=true",
+                "fragile": fragile_all,
+            }
         for bi, b in enumerate(batches_in):
             v_err = _validate_batch_actions(copy.deepcopy(b["actions"]))
             if v_err:
@@ -6607,12 +7131,14 @@ def _handle_recipe(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         for bi, b in enumerate(batches):
             body: dict[str, Any] = {
                 "actions": b.get("actions") or [],
-                "description": f"Рецепт «{name}» · {bi + 1}/{len(batches)}",
+                "description": _hud_text(f"Рецепт «{name}» · {bi + 1}/{len(batches)}", f"Recipe “{name}” · {bi + 1}/{len(batches)}"),
                 "owner": f"recipe:{name}"[:64],
                 "min_glow_sec": 0.3,
                 "_recipe_replay": True,
                 "operator": payload.get("operator"),
             }
+            if payload.get("lease_id") is not None:
+                body["lease_id"] = payload.get("lease_id")
             if bi == len(batches) - 1 and payload.get("inspect_after", True) not in (None, False):
                 body["inspect_after"] = payload.get("inspect_after", True)
             code, res = _internal_batch_call(body)
@@ -6699,6 +7225,14 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
                 err_al = _apply_alias(act, "sec", ("seconds", "timeout", "timeout_sec"), idx, op)
                 if err_al:
                     return err_al
+                ms_val = act.get("ms") if act.get("ms") is not None else act.get("milliseconds")
+                if act.get("ms") is not None and act.get("milliseconds") is not None and float(act["ms"]) != float(act["milliseconds"]):
+                    return f"step {idx} (wait): conflicting keys 'ms' and 'milliseconds'"
+                if ms_val is not None:
+                    ms_sec = float(ms_val) / 1000.0
+                    if act.get("sec") is not None and abs(float(act["sec"]) - ms_sec) > 1e-6:
+                        return f"step {idx} (wait): conflicting keys 'sec' and 'ms'"
+                    act["sec"] = ms_sec
             elif op in ("type", "type_ui"):
                 err_al = _apply_alias(act, "text", ("value",), idx, op)
                 if err_al:
@@ -6807,9 +7341,17 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
             elif op == "burst_capture":
                 if not act.get("dir"):
                     return f"step {idx}: burst_capture requires local 'dir' path"
-                _bp, bp_err = _validate_local_fs_path(str(act["dir"]))
+                _bp, bp_err = _resolve_validated_local_path(str(act["dir"]))
                 if bp_err:
                     return f"step {idx}: burst_capture invalid dir ({bp_err})"
+                if act.get("hwnd") is not None:
+                    int(act["hwnd"])
+                if act.get("display") is not None:
+                    int(act["display"])
+                if act.get("quality") is not None:
+                    q_bc = int(act["quality"])
+                    if q_bc < 1 or q_bc > 100:
+                        return f"step {idx}: burst_capture quality must be 1..100"
                 if act.get("prefix") is not None:
                     pf_s = str(act["prefix"])
                     if ".." in pf_s or "/" in pf_s or "\\" in pf_s:
@@ -6842,12 +7384,17 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
                 if w_sec < 0:
                     return f"step {idx} (wait): duration must be >= 0 (got {w_sec})"
             elif op == "open_uri":
-                if not act.get("uri"):
-                    return f"step {idx}: open_uri requires 'uri' (e.g. {{\"op\":\"open_uri\",\"uri\":\"https://...\"}})"
+                uri_err = _validate_open_uri(str(act.get("uri") or ""))
+                if uri_err:
+                    return f"step {idx}: {uri_err}"
             elif op == "launch":
                 cmd = act.get("cmd")
                 if not cmd or (not isinstance(cmd, (str, list))):
                     return f"step {idx}: launch requires 'cmd' (str or list, e.g. {{\"op\":\"launch\",\"cmd\":\"notepad.exe\"}})"
+                if act.get("args") is not None and not isinstance(act["args"], list):
+                    return f"step {idx}: launch args must be a list of strings"
+                if act.get("cwd") is not None and not isinstance(act["cwd"], str):
+                    return f"step {idx}: launch cwd must be a string path"
                 if act.get("env") is not None:
                     if not isinstance(act["env"], dict):
                         return f"step {idx}: launch env must be an object of string key/value pairs"
@@ -6857,8 +7404,8 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
                         if not eks or "=" in eks or "\x00" in eks or "\x00" in evs:
                             return f"step {idx}: launch env contains invalid key/value {ek!r}"
             elif op == "wait_window":
-                if act.get("hwnd") is None and not act.get("title"):
-                    return f"step {idx}: wait_window requires 'title' or 'hwnd'"
+                if act.get("hwnd") is None and not act.get("title") and not act.get("process"):
+                    return f"step {idx}: wait_window requires 'title', 'process', or 'hwnd'"
                 if act.get("hwnd") is not None:
                     int(act["hwnd"])
                 w_mode = _validate_match_mode(str(act.get("match_mode", "substring")))
@@ -6871,17 +7418,19 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
                         return f"step {idx}: wait_window title {ts_chk!r} looks like a wildcard glob; match_mode='substring' matches literal text — pass {ts_chk.strip('*')!r} without '*'"
                 float(act.get("timeout", 4.0))
             elif op == "assert_window":
-                if act.get("hwnd") is None and not act.get("title"):
-                    return f"step {idx}: assert_window requires 'title' or 'hwnd'"
+                if act.get("hwnd") is None and not act.get("title") and not act.get("process"):
+                    return f"step {idx}: assert_window requires 'title', 'process', or 'hwnd'"
                 if act.get("hwnd") is not None:
                     int(act["hwnd"])
                 else:
                     _validate_match_mode(str(act.get("match_mode", "substring")))
             elif op == "focus":
-                if act.get("hwnd") is None and not act.get("title"):
-                    return f"step {idx}: focus requires 'title' or 'hwnd'"
+                if act.get("hwnd") is None and not act.get("title") and not act.get("process"):
+                    return f"step {idx}: focus requires 'title', 'process', or 'hwnd'"
                 if act.get("hwnd") is not None:
                     int(act["hwnd"])
+                if act.get("match_mode") is not None:
+                    _validate_match_mode(str(act["match_mode"]))
             elif op == "assert_clipboard_seq":
                 int(act["seq"])
                 cb_exp = str(act.get("expect", "")).strip().lower()
@@ -6944,7 +7493,15 @@ def _validate_batch_actions(actions: list[Any]) -> str | None:
                         return f"step {idx}: invalid type_ui method {m_mode!r}"
                 float(act.get("timeout", 0.0))
                 int(act.get("index", 0))
+                if act.get("hwnd") is not None:
+                    int(act["hwnd"])
+                if act.get("match_mode") is not None:
+                    _validate_match_mode(str(act["match_mode"]))
             elif op in ("wait_ui", "assert_ui"):
+                if act.get("hwnd") is not None:
+                    int(act["hwnd"])
+                if act.get("match_mode") is not None:
+                    _validate_match_mode(str(act["match_mode"]))
                 wu_mark = act.get("mark_id")
                 if wu_mark is None:
                     wu_mark = act.get("element_id")
@@ -7042,6 +7599,9 @@ def _hotkey_listener() -> None:
                 if pname and OVERLAY is not None:
                     def _run_preset(pn: str = pname) -> None:
                         t_req = time.monotonic()
+                        if OVERLAY.user_paused:
+                            OVERLAY.set_hud("aborted", _hud_text(f"Пресет {pn}: пауза (Esc)", f"Preset {pn}: paused (Esc)"), hold_sec=2.5, force=True)
+                            return
                         try:
                             plan = system_ops.prepare_system_plan(preset=pn)
                         except system_ops.PlanValidationError as ve:
@@ -7051,12 +7611,30 @@ def _hotkey_listener() -> None:
                         if not got:
                             OVERLAY.set_hud("aborted", f"Пресет {pn}: занято ({cur_owner})", hold_sec=2.5, force=True)
                             return
+                        esc_ok = False
                         try:
-                            res = system_ops.execute_system_plan(plan, focus_fn=_focus_window, req_start_monotonic=t_req)
+                            if OVERLAY.user_paused:
+                                return
+                            esc_ok = OVERLAY.begin_control(
+                                _monitor_bounds(None),
+                                shield=False,
+                                status_text=_hud_text(f"Хоткей · {pn[:36]} (Esc — стоп)", f"Hotkey · {pn[:36]} (Esc to stop)"),
+                            )
+                            if not esc_ok:
+                                OVERLAY.set_hud("aborted", _hud_text(f"Пресет {pn}: ошибка хука Esc", f"Preset {pn}: Esc hook failed"), hold_sec=2.5, force=True)
+                                return
+                            res = system_ops.execute_system_plan(
+                                plan, focus_fn=_focus_window, req_start_monotonic=t_req, abort_event=OVERLAY.abort_event
+                            )
                             status = "done" if res.get("ok") else "aborted"
-                            txt = f"Пресет {pn}: {res.get('total_ms', 0)} мс" if res.get("ok") else f"Пресет {pn}: {res.get('error', 'ошибка')[:48]}"
+                            txt = _hud_text(
+                                f"Пресет {pn}: {res.get('total_ms', 0)} мс" if res.get("ok") else f"Пресет {pn}: {res.get('error', 'ошибка')[:48]}",
+                                f"Preset {pn}: {res.get('total_ms', 0)} ms" if res.get("ok") else f"Preset {pn}: {res.get('error', 'error')[:48]}",
+                            )
                             OVERLAY.set_hud(status, txt, hold_sec=2.5, force=True)
                         finally:
+                            if esc_ok:
+                                OVERLAY.end_control()
                             OVERLAY.release_control()
                     threading.Thread(target=_run_preset, daemon=True).start()
     finally:

@@ -142,6 +142,8 @@ user32.KillTimer.argtypes = (wt.HWND, ULONG_PTR)
 user32.KillTimer.restype = wt.BOOL
 user32.GetMessageW.argtypes = (ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT)
 user32.GetMessageW.restype = wt.BOOL
+user32.PeekMessageW.argtypes = (ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT)
+user32.PeekMessageW.restype = wt.BOOL
 user32.TranslateMessage.argtypes = (ctypes.POINTER(wt.MSG),)
 user32.TranslateMessage.restype = wt.BOOL
 user32.DispatchMessageW.argtypes = (ctypes.POINTER(wt.MSG),)
@@ -179,11 +181,19 @@ def _rgba_to_premultiplied_bgra(rgba: Image.Image) -> bytes:
 def _blit_bgra(hwnd: int, x: int, y: int, w: int, h: int, bgra: bytes, sca: int = 255) -> None:
     if not hwnd or w <= 0 or h <= 0 or not bgra:
         return
-    hdc_screen = user32.GetDC(0)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    if len(bgra) != int(w) * int(h) * 4:
+        return
+    hdc_screen = 0
+    hdc_mem = 0
     hbmp = 0
     old = 0
     try:
+        hdc_screen = user32.GetDC(0)
+        if not hdc_screen:
+            return
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            return
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.biWidth = w
@@ -206,7 +216,7 @@ def _blit_bgra(hwnd: int, x: int, y: int, w: int, h: int, bgra: bytes, sca: int 
             hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA,
         )
     finally:
-        if old:
+        if old and hdc_mem:
             gdi32.SelectObject(hdc_mem, old)
         if hbmp:
             gdi32.DeleteObject(hbmp)
@@ -559,12 +569,14 @@ def render_ring_frames(
         rx1 = rx0 + tw + ring_pad * 2
         ry1 = ry0 + th + ring_pad * 2
 
-    ss = 2  # 2x supersampling for crisp vector anti-aliasing
+    area = win_w * win_h
+    ss = 1 if area > 1_200_000 else 2  # drop 2x supersampling on large/4K targets to cap memory
+    eff_phases = min(max(1, n_phases), 2 if area > 2_000_000 else max(1, n_phases))
     frames: list[bytes] = []
     font_num = _load_font("bold", int(round(12 * sc * ss))) if step_num is not None else None
 
-    for pi in range(max(1, n_phases)):
-        t = pi / float(max(1, n_phases - 1))  # 0.0 .. 1.0
+    for pi in range(eff_phases):
+        t = pi / float(max(1, eff_phases - 1))  # 0.0 .. 1.0
         glow_alpha = int(round(85 + 115 * t))
         glow_expand = int(round((2 + 4 * t) * sc))
         stroke_w = max(2, int(round((3.0 + 0.6 * t) * sc * ss)))
@@ -752,9 +764,11 @@ def render_bubble_pair(
     sp = int(metrics["shadow_pad"])
     prim, bright, glow, badge_bg, badge_fg = ACCENTS.get(accent, ACCENTS["amber"])
 
-    # Compute window bounds that tightly wrap card + stretched tail + drop shadow
+    # Compute window bounds that tightly wrap card + bounded tail + drop shadow
     cl, ct, cr, cb = card_rect
-    ax, ay = anchor_pt
+    max_stretch = int(round(480 * sc))
+    ax = max(cl - max_stretch, min(cr + max_stretch, int(anchor_pt[0])))
+    ay = max(ct - max_stretch, min(cb + max_stretch, int(anchor_pt[1])))
 
     ext_l = sp + max(tail_h if side == "right" else 0, cl - ax)
     ext_r = sp + max(tail_h if side == "left" else 0, ax - cr)
@@ -806,8 +820,8 @@ def render_bubble_pair(
     sh_d.polygon([(p_base1[0], p_base1[1] + sh_dy), (p_tip[0], p_tip[1] + sh_dy), (p_base2[0], p_base2[1] + sh_dy)], fill=(0, 0, 0, 130))
     sh_img = sh_img.filter(ImageFilter.GaussianBlur(radius=max(3.0, 6.5 * sc)))
 
-    # 2) Build 2x supersampled glass-dark card + seamless tail
-    ss = 2
+    # 2) Build supersampled glass-dark card + seamless tail (cap supersampling on large bounds)
+    ss = 1 if (win_w * win_h) > 1_200_000 else 2
     W2, H2 = win_w * ss, win_h * ss
     x0, y0, x1, y1 = cx0 * ss, cy0 * ss, cx1 * ss, cy1 * ss
     r2 = rad * ss
@@ -1052,24 +1066,35 @@ class GuideOverlayManager:
 
     def _esc_hook_loop(self, stop_ev: threading.Event) -> None:
         tid = int(kernel32.GetCurrentThreadId())
+        msg = wt.MSG()
+        # Force thread message queue creation BEFORE publishing _esc_tid so PostThreadMessageW(WM_QUIT) never fails
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         with self._esc_lock:
-            if self._esc_stop is stop_ev:
-                self._esc_tid = tid
+            if stop_ev.is_set() or self._esc_stop is not stop_ev:
+                return
+            self._esc_tid = tid
         KBPROC = ctypes.WINFUNCTYPE(wt.LPARAM, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
         def _kb(nCode: int, wParam: int, lParam: int) -> int:
             if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if kb.vkCode == VK_ESCAPE and not (kb.flags & LLKHF_INJECTED):
-                    self.clear()
+                    # Lock-free: post to UI thread so WH_KEYBOARD_LL never blocks on self._lock
+                    ui_tid = self._ui_tid
+                    if ui_tid:
+                        try:
+                            user32.PostThreadMessageW(int(ui_tid), WM_APP_QUIT + 1, 0, 0)
+                        except Exception:
+                            pass
             return int(user32.CallNextHookEx(None, nCode, wParam, lParam))
 
         cb = KBPROC(_kb)
         h_kb = user32.SetWindowsHookExW(WH_KEYBOARD_LL, cb, None, 0)
         if not h_kb:
             return
-        msg = wt.MSG()
         try:
+            if stop_ev.is_set():
+                return
             while not stop_ev.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if stop_ev.is_set():
                     break
@@ -1153,7 +1178,8 @@ class GuideOverlayManager:
                     "anchor_hwnd": ahwnd,
                 })
 
-        self._ensure_esc_hook(True)
+        has_any = self.count() > 0
+        self._ensure_esc_hook(has_any)
         self._signal_sync()
         return created
 
@@ -1275,8 +1301,10 @@ class GuideOverlayManager:
     def _ui_loop(self) -> None:
         self._ui_tid = int(kernel32.GetCurrentThreadId())
         hinst = win32api.GetModuleHandle(None)
-        ring_cls = "FastDesktopGuideRingV1"
-        bub_cls = "FastDesktopGuideBubbleV1"
+        cls_tag = secrets.token_hex(4)
+        ring_cls = f"FastDesktopGuideRing_{cls_tag}"
+        bub_cls = f"FastDesktopGuideBubble_{cls_tag}"
+        registered_classes: list[str] = []
         h_hand = win32gui.LoadCursor(0, win32con.IDC_HAND)
         h_arrow = win32gui.LoadCursor(0, win32con.IDC_ARROW)
 
@@ -1351,6 +1379,7 @@ class GuideOverlayManager:
             wc.lpfnWndProc = proc
             try:
                 win32gui.RegisterClass(wc)
+                registered_classes.append(cname)
             except Exception:
                 pass
 
@@ -1438,16 +1467,23 @@ class GuideOverlayManager:
 
                 # 3) Create windows & initial render if newly added
                 if not it.ring_hwnd or not it.bubble_hwnd:
-                    self._build_item_graphics(it, cursor_pt=cur_pt, avoid_rects=other_avoid)
-                    placed_cards.append(it.card_rect)
-                    rx, ry, rw, rh = it.ring_win_rect
-                    bx, by, bw, bh = it.bubble_win_rect
-                    it.cur_bubble_pos = (bx, by)
-                    it.ring_hwnd = win32gui.CreateWindowEx(RING_EX_STYLE, ring_cls, "", POPUP_STYLE, rx, ry, rw, rh, 0, 0, hinst, None)
-                    # Start bubble with WS_EX_TRANSPARENT so body NEVER blocks clicks to other apps; only close 'x' toggles it off
-                    it.bubble_hwnd = win32gui.CreateWindowEx(BUBBLE_EX_STYLE | win32con.WS_EX_TRANSPARENT, bub_cls, "", POPUP_STYLE, bx, by, bw, bh, 0, 0, hinst, None)
-                    it.is_click_through = True
-                    self._bubble_hwnd_map[int(it.bubble_hwnd)] = it.gid
+                    try:
+                        self._build_item_graphics(it, cursor_pt=cur_pt, avoid_rects=other_avoid)
+                        placed_cards.append(it.card_rect)
+                        rx, ry, rw, rh = it.ring_win_rect
+                        bx, by, bw, bh = it.bubble_win_rect
+                        it.cur_bubble_pos = (bx, by)
+                        if not it.ring_hwnd:
+                            it.ring_hwnd = win32gui.CreateWindowEx(RING_EX_STYLE, ring_cls, "", POPUP_STYLE, rx, ry, rw, rh, 0, 0, hinst, None)
+                        # Start bubble with WS_EX_TRANSPARENT so body NEVER blocks clicks to other apps; only close 'x' toggles it off
+                        if not it.bubble_hwnd:
+                            it.bubble_hwnd = win32gui.CreateWindowEx(BUBBLE_EX_STYLE | win32con.WS_EX_TRANSPARENT, bub_cls, "", POPUP_STYLE, bx, by, bw, bh, 0, 0, hinst, None)
+                        it.is_click_through = True
+                        self._bubble_hwnd_map[int(it.bubble_hwnd)] = it.gid
+                    except Exception:
+                        self._destroy_item_windows(it)
+                        it.pending_close_at = 1.0
+                        raise
 
                 # 4) Optional auto-dismiss when user clicks inside the highlighted target
                 if it.dismiss_on_click:
@@ -1478,6 +1514,10 @@ class GuideOverlayManager:
                     try:
                         ex_style = BUBBLE_EX_STYLE | (win32con.WS_EX_TRANSPARENT if want_ct else 0)
                         win32gui.SetWindowLong(int(it.bubble_hwnd), win32con.GWL_EXSTYLE, ex_style)
+                        win32gui.SetWindowPos(
+                            int(it.bubble_hwnd), 0, 0, 0, 0, 0,
+                            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED,
+                        )
                         it.is_click_through = want_ct
                     except Exception:
                         pass
@@ -1606,6 +1646,9 @@ class GuideOverlayManager:
             while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
                 if msg.message == WM_APP_QUIT:
                     break
+                if msg.message == WM_APP_QUIT + 1:
+                    self.clear()
+                    continue
                 if msg.message in (WM_TIMER, WM_APP_SYNC):
                     try:
                         _tick()
@@ -1623,4 +1666,9 @@ class GuideOverlayManager:
                 self._items.clear()
             for it in rem:
                 self._destroy_item_windows(it)
+            for cname in registered_classes:
+                try:
+                    win32gui.UnregisterClass(cname, hinst)
+                except Exception:
+                    pass
             self._ensure_esc_hook(False)

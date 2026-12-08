@@ -13,7 +13,7 @@ Instead of relying on slow, provider-locked screenshot loops, FastDesktop reads 
 - **Handle both standard apps and 3D / canvases / games.** In normal Windows apps and browsers, it reads native UI Automation controls directly for speed and accuracy. For canvas, GPU/DirectX/OpenGL tools, and games, it automatically switches to a grid-marked screenshot, 1:1 region zoom, and local Windows OCR.
 - **Work in the background without stealing your mouse.** Where an app supports it, FastDesktop can inspect or click another window without switching focus or moving your physical cursor.
 - **Save routines as reusable recipes.** Turn a successful sequence of steps into a named recipe and replay it in seconds with zero extra model turns.
-- **Stay strictly under your control.** Pressing physical `Esc` pauses input immediately, password fields are redacted before any image leaves the helper, and everything runs locally on `127.0.0.1`.
+- **Stay strictly under your control.** Pressing physical `Esc` pauses input immediately, password fields in `ui_inspect` and `quiet_window` are redacted before the image leaves the helper, windows matching `FASTDESKTOP_PROTECTED_TITLES` are blocked across all captures and actions, and everything runs locally on `127.0.0.1`.
 
 ### Architecture
 

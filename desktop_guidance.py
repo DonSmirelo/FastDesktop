@@ -42,7 +42,7 @@ def operator_label(operator: object) -> str:
     return f"{title} · {model or 'модель не указана'}"
 
 
-SKILL_DIR = Path(__file__).resolve().parent / "skills" / "fast-desktop-screen"
+SKILL_DIR = Path(os.environ.get("FASTDESKTOP_SKILL_DIR") or (Path(__file__).resolve().parent / "skills" / "fast-desktop-screen"))
 TOOL_HINT = (
     "Act directly with the current model and verify the result in the same call. "
     "One operator controls the screen at a time. Use guide for show-me requests."

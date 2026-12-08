@@ -20,16 +20,37 @@ _program = Path(__file__).with_name("ScreenText.exe")
 
 def _close() -> None:
     global _process
-    if _process is not None:
-        if _process.poll() is None:
-            _process.kill()
-        _process.wait(timeout=1)
-        _process.stdin.close()
-        _process.stdout.close()
-        _process = None
+    proc = _process
+    _process = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except Exception:
+        pass
+    for pipe in (proc.stdin, proc.stdout):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
 
-atexit.register(_close)
+def _atexit_close() -> None:
+    acquired = _lock.acquire(blocking=False)
+    try:
+        _close()
+    finally:
+        if acquired:
+            _lock.release()
+
+
+atexit.register(_atexit_close)
 
 
 def read(image: Image.Image) -> dict:
@@ -51,23 +72,34 @@ def read(image: Image.Image) -> dict:
                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             )
         child = _process
-        result = queue.Queue(maxsize=1)
+        result: queue.Queue[tuple[dict, bool]] = queue.Queue(maxsize=1)
 
         def exchange() -> None:
             try:
+                assert child.stdin is not None and child.stdout is not None
                 child.stdin.write(request)
                 child.stdin.flush()
                 line = child.stdout.readline(262144)
-                result.put(json.loads(line))
+                if not line or not line.endswith(b"\n"):
+                    result.put(({"error": "reader_unavailable"}, True))
+                    return
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    result.put(({"error": "reader_unavailable"}, True))
+                    return
+                result.put((data, False))
             except (OSError, ValueError):
-                result.put({"error": "reader_unavailable"})
+                result.put(({"error": "reader_unavailable"}, True))
 
         threading.Thread(target=exchange, daemon=True).start()
         try:
-            response = result.get(timeout=1.5)
+            response, desync = result.get(timeout=1.5)
         except queue.Empty:
             _close()
             return {"error": "reader_timeout"}
+        if desync:
+            _close()
+            return response
         if "lines" in response:
             # Keep neighboring labels in reading order without guessing their meaning.
             rows = []
@@ -84,6 +116,7 @@ def read(image: Image.Image) -> dict:
         return response
     except Exception:
         # OCR is supplemental. Even a malformed worker response must leave the image usable.
+        _close()
         return {"error": "reader_unavailable"}
     finally:
         _lock.release()

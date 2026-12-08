@@ -147,7 +147,13 @@ SNAPSHOT_TTL_SEC = 180.0
 MAX_VISITED_NODES = 2500
 MAX_BFS_QUEUE = 1200
 MAX_CHILDREN_PER_NODE = 180
+MAX_CHILDREN_SCAN = 1200
 MAX_PENDING_JOBS = 16
+_OFFSCREEN_PRUNABLE_ITEM_TYPES: frozenset[int] = frozenset({
+    50007,  # ListItem
+    50024,  # TreeItem
+    50029,  # DataItem
+})
 
 
 class UiaError(RuntimeError):
@@ -172,30 +178,34 @@ class _CallGate:
     def __init__(self, on_side_effect_start: Callable[[], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._state = "pending"  # pending -> cancelled | dispatched -> done
+        self._cancel_requested = False
         self._on_se_start = on_side_effect_start
 
     def is_cancelled(self) -> bool:
         with self._lock:
-            return self._state == "cancelled"
+            return self._state == "cancelled" or self._cancel_requested
 
     def is_dispatched(self) -> bool:
         with self._lock:
             return self._state in ("dispatched", "done")
 
     def try_cancel(self) -> bool:
-        """Atomically cancel if no side-effecting COM call has started yet. Returns True if cancelled."""
+        """Atomically record cancellation; returns True iff no side-effecting COM call has started yet."""
         with self._lock:
+            self._cancel_requested = True
             if self._state == "pending":
                 self._state = "cancelled"
                 return True
             return self._state == "cancelled"
 
     def enter_side_effect(self, stage: str) -> None:
-        """Atomically transition pending -> dispatched, or raise if already cancelled."""
+        """Atomically transition pending -> dispatched, or raise if cancellation was requested."""
         cb: Callable[[], None] | None = None
         with self._lock:
             if self._state == "cancelled":
                 raise UiaError(f"UIA operation cancelled before {stage}")
+            if self._cancel_requested:
+                raise UiaOutcomeUnknownError(f"UIA operation cancelled before {stage} after prior side effect")
             if self._state == "pending":
                 self._state = "dispatched"
                 cb = self._on_se_start
@@ -1131,31 +1141,36 @@ class UiaEngine:
                 else:
                     unknown_pw_rects.append(r)
 
-        # Native C++ subtree sweep for confirmed IsPassword==True controls (independent of max_elements/max_depth)
-        pw_native_truncated = False
-        if scan_all_passwords and self._pw_true_cond is not None and self._cr_pw_only is not None:
-            try:
-                pw_arr = root.FindAllBuildCache(self._uia_mod.TreeScope_Subtree, self._pw_true_cond, self._cr_pw_only)
-                if pw_arr:
-                    pw_len = int(pw_arr.Length)
-                    if pw_len > 128:
-                        pw_native_truncated = True
-                        _add_trunc("pw_scan_cap", f"pw_scan_cap({pw_len}>128)")
-                    for pi in range(min(pw_len, 128)):
-                        pel = pw_arr.GetElement(pi)
-                        if not pel:
-                            continue
-                        try:
-                            if bool(pel.CachedIsOffscreen):
-                                continue
-                        except Exception:
-                            pass
-                        _record_pw_rect(self._read_cached_rect(pel), confirmed=True)
-            except Exception:
-                pw_native_truncated = True
-                _add_trunc("pw_scan_error", "pw_scan_error")
-
+        # Bounded BFS below performs password detection under budget_sec/MAX_VISITED_NODES/cancel_event
+        # (never call uncapped TreeScope_Subtree FindAllBuildCache which can wedge the sole MTA thread).
         q: collections.deque[tuple[Any, int]] = collections.deque()
+
+        def _is_offscreen_list_item(child_el: Any) -> bool:
+            """Skip guaranteed-offscreen ListItem/TreeItem/DataItem rows when include_offscreen=False.
+
+            Fail-closed: returns False whenever control type, offscreen flag, or bounding rect cannot be verified.
+            """
+            if include_offscreen or not child_el:
+                return False
+            try:
+                c_ct = int(child_el.CachedControlType)
+            except Exception:
+                return False
+            if c_ct not in _OFFSCREEN_PRUNABLE_ITEM_TYPES:
+                return False
+            try:
+                if bool(child_el.CachedIsOffscreen):
+                    return True
+            except Exception:
+                return False
+            try:
+                br = child_el.CachedBoundingRectangle
+                rl, rt, rr, rb = int(br.left), int(br.top), int(br.right), int(br.bottom)
+                if rr > rl and rb > rt and _clip_rect((rl, rt, rr, rb), capture_rect) is None:
+                    return True
+            except Exception:
+                return False
+            return False
 
         def _enqueue_children_array(arr: Any, child_depth: int) -> None:
             # IMPORTANT: in comtypes, NULL COM pointers pass `is not None` but evaluate falsy (`bool(arr) == False`)
@@ -1168,10 +1183,11 @@ class UiaEngine:
                 return
             if clen <= 0:
                 return
-            cap = min(clen, MAX_CHILDREN_PER_NODE)
-            if clen > MAX_CHILDREN_PER_NODE:
-                _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_PER_NODE})")
-            for i in range(cap):
+            scan_cap = min(clen, MAX_CHILDREN_SCAN)
+            if clen > MAX_CHILDREN_SCAN:
+                _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_SCAN})")
+            enqueued = 0
+            for i in range(scan_cap):
                 if len(q) >= MAX_BFS_QUEUE:
                     _add_trunc("queue_cap", f"queue_cap({MAX_BFS_QUEUE})")
                     break
@@ -1180,28 +1196,41 @@ class UiaEngine:
                         _add_trunc("budget_sec", f"budget_sec({budget_sec:.1f}s)")
                     break
                 child = arr.GetElement(i)
-                if child:
-                    q.append((child, child_depth))
+                if not child:
+                    continue
+                if _is_offscreen_list_item(child):
+                    continue
+                if enqueued >= MAX_CHILDREN_PER_NODE:
+                    _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_PER_NODE})")
+                    break
+                q.append((child, child_depth))
+                enqueued += 1
 
         def _enqueue_via_walker(parent_el: Any, child_depth: int) -> None:
             """Bounded sibling iteration that avoids materializing thousands of children on wide lists/tables."""
             try:
                 ch = self._walker.GetFirstChildElementBuildCache(parent_el, self._cr_node_only)
                 n_walk = 0
+                enqueued = 0
                 while ch:
                     if gate.is_cancelled():
                         break
                     if time.monotonic() >= deadline:
                         _add_trunc("budget_sec", f"budget_sec({budget_sec:.1f}s)")
                         break
-                    if n_walk >= MAX_CHILDREN_PER_NODE:
-                        _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_PER_NODE})")
+                    if n_walk >= MAX_CHILDREN_SCAN:
+                        _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_SCAN})")
                         break
                     if len(q) >= MAX_BFS_QUEUE:
                         _add_trunc("queue_cap", f"queue_cap({MAX_BFS_QUEUE})")
                         break
-                    q.append((ch, child_depth))
                     n_walk += 1
+                    if not _is_offscreen_list_item(ch):
+                        if enqueued >= MAX_CHILDREN_PER_NODE:
+                            _add_trunc("children_cap", f"children_cap({MAX_CHILDREN_PER_NODE})")
+                            break
+                        q.append((ch, child_depth))
+                        enqueued += 1
                     ch = self._walker.GetNextSiblingElementBuildCache(ch, self._cr_node_only)
             except Exception:
                 _add_trunc("subtree_error", "subtree_error")
@@ -1323,14 +1352,15 @@ class UiaEngine:
             seen_keys.add(dedup_key)
             collected.append(info)
 
-        # Password scan is complete iff native sweep succeeded without cap/error and traversal did not hit hard failures
-        pw_blocking_truncs = truncated_tags - {"max_elements", "max_depth"}
+        # Password scan is complete iff scan_all_passwords was enabled and BFS did not hit any truncation
+        # other than max_elements (which continues scanning passwords until queue/budget/depth completes).
+        pw_blocking_truncs = truncated_tags - {"max_elements"}
         stats = {
             "visited": visited,
             "matched": len(collected),
             "truncated": len(truncated_reasons) > 0,
             "truncated_reason": ", ".join(truncated_reasons) if truncated_reasons else None,
-            "password_scan_complete": (not pw_native_truncated) and (len(pw_blocking_truncs) == 0),
+            "password_scan_complete": bool(scan_all_passwords) and (len(pw_blocking_truncs) == 0),
             "confirmed_passwords": len(confirmed_pw_rects),
             "unknown_input_masks": len(unknown_pw_rects),
             "uia_ms": int((time.monotonic() - t0) * 1000),
@@ -1458,34 +1488,8 @@ class UiaEngine:
         matches: list[dict[str, Any]] = []
         stats: dict[str, Any] = {}
 
-        # Fast native C++ FindAllBuildCache path when automation_id is specified (avoids full Python BFS)
-        if automation_id and not name:
-            ct_valid_for_fast = True
-            ct_id_match: int | None = None
-            if ct_norm:
-                ct_id_match = next((k for k, v in CONTROL_TYPE_NAMES.items() if v.lower() in ct_norm), None)
-                if ct_id_match is None:
-                    ct_valid_for_fast = False
-            if ct_valid_for_fast:
-                try:
-                    root_fast = self._auto.ElementFromHandle(hwnd)
-                    if root_fast:
-                        cond = self._auto.CreatePropertyCondition(self._uia_mod.UIA_AutomationIdPropertyId, str(automation_id).strip())
-                        if ct_id_match is not None:
-                            ct_cond = self._auto.CreatePropertyCondition(self._uia_mod.UIA_ControlTypePropertyId, ct_id_match)
-                            cond = self._auto.CreateAndCondition(cond, ct_cond)
-                        arr = root_fast.FindAllBuildCache(self._uia_mod.TreeScope_Subtree, cond, self._cr_node_only)
-                        if arr and int(arr.Length) > 0:
-                            for fi in range(min(int(arr.Length), max(idx + 5, 32))):
-                                fel = arr.GetElement(fi)
-                                if not fel:
-                                    continue
-                                finfo = self._extract_cached_node(fel, 1, win_rect, cap_rect, read_value=False)
-                                if finfo and finfo["rect"] is not None:
-                                    matches.append(finfo)
-                except Exception:
-                    matches = []
-
+        # Use bounded _bfs_collect (respects budget_sec, MAX_VISITED_NODES, cancel_event) instead of
+        # uncapped TreeScope_Subtree FindAllBuildCache which can wedge the MTA worker on wide virtualized trees.
         if not matches:
             matches, _, stats = self._bfs_collect(
                 hwnd=hwnd,
@@ -1586,6 +1590,45 @@ class UiaEngine:
     # ------------------------------------------------------------------
     # Public methods called by daemon.py
     # ------------------------------------------------------------------
+    def scan_password_rects(
+        self,
+        *,
+        hwnd: int,
+        win_rect: tuple[int, int, int, int],
+        capture_rect: tuple[int, int, int, int],
+        pid: int = 0,
+        max_depth: int = 30,
+        timeout_sec: float = 1.5,
+    ) -> dict[str, Any]:
+        """Lightweight password-only UIA scan that NEVER stores a snapshot or evicts live snapshot_ids."""
+        max_d = max(1, min(int(max_depth), 40))
+
+        def _work(gate: _CallGate) -> dict[str, Any]:
+            live_pid, _live_title = self._validate_hwnd_and_tracker(hwnd, expected_pid=pid or None)
+            _, pw_rects, stats = self._bfs_collect(
+                hwnd=hwnd,
+                win_rect=win_rect,
+                capture_rect=capture_rect,
+                max_depth=max_d,
+                max_elements=1,
+                interactive_only=True,
+                include_offscreen=False,
+                filter_text=None,
+                control_types_norm=None,
+                gate=gate,
+                budget_sec=min(2.5, max(0.4, float(timeout_sec) - 0.25)),
+                read_values=False,
+                scan_all_passwords=True,
+            )
+            self._validate_hwnd_and_tracker(hwnd, expected_pid=live_pid)
+            return {
+                "password_rects": [list(r) for r in pw_rects],
+                "password_scan_complete": bool(stats.get("password_scan_complete", False)),
+                "truncated_reason": stats.get("truncated_reason"),
+            }
+
+        return self._call(_work, timeout=max(0.8, float(timeout_sec)))
+
     def inspect_window(
         self,
         hwnd: int,
@@ -2346,11 +2389,14 @@ class UiaEngine:
                 meta["has_visible_rect"] = False
 
             def _acquire_and_run(pat_id: int, iface: Any, label: str, runner: Callable[[Any], str]) -> str | None:
-                pat = el.GetCurrentPattern(pat_id)
-                if not pat:
-                    return None
-                obj = pat.QueryInterface(iface)
-                if not obj:
+                try:
+                    pat = el.GetCurrentPattern(pat_id)
+                    if not pat:
+                        return None
+                    obj = pat.QueryInterface(iface)
+                    if not obj:
+                        return None
+                except Exception:
                     return None
                 gate.enter_side_effect(label)
                 try:
@@ -2494,10 +2540,20 @@ class UiaEngine:
                 meta["has_visible_rect"] = False
 
             if m == "value_pattern" or (m == "auto" and clear and not enter):
-                pat = el.GetCurrentPattern(uia.UIA_ValuePatternId)
-                if pat:
-                    vp = pat.QueryInterface(uia.IUIAutomationValuePattern)
-                    if bool(vp.CurrentIsReadOnly):
+                vp = None
+                is_ro = False
+                vp_err: Exception | None = None
+                try:
+                    pat = el.GetCurrentPattern(uia.UIA_ValuePatternId)
+                    if pat:
+                        vp = pat.QueryInterface(uia.IUIAutomationValuePattern)
+                        if vp:
+                            is_ro = bool(vp.CurrentIsReadOnly)
+                except Exception as exc:
+                    vp = None
+                    vp_err = exc
+                if vp is not None:
+                    if is_ro:
                         if m == "value_pattern":
                             raise UiaError(f"Element {meta['name']!r} ValuePattern is read-only")
                     else:
@@ -2524,7 +2580,8 @@ class UiaEngine:
                         meta["y"] = meta["center"][1]
                         return meta
                 elif m == "value_pattern":
-                    raise UiaError(f"Element {meta['name']!r} does not support ValuePattern")
+                    detail = f": {vp_err}" if vp_err is not None else ""
+                    raise UiaError(f"Element {meta['name']!r} does not support ValuePattern{detail}")
 
             # SendInput path requires fresh visible coordinates
             if not meta["has_visible_rect"]:
