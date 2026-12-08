@@ -537,7 +537,7 @@ def ui_inspect(
 ) -> str | list[Any]:
     """Inspect a window via native Windows UI Automation (UIA-first) + automatic Set-of-Mark/Grid screenshot fallback + 1:1 Zoom.
 
-    app_guide() describes operator selection and available app tips. operator identifies the current caller for the HUD.
+    app_guide() returns desktop usage tips and available app guides. operator identifies the current caller for the HUD.
     Default `screenshot="auto"` returns fast text-only `compact_tree` for standard UIA windows (<100ms, no truncation)
     and automatically attaches an annotated inline JPEG with grid (A1..H6) for GPU/Slate/OpenGL/canvas/game apps (UE5, Blender, Figma, Bannerlord).
     Default `inline=True` fits screenshots <=9.4 KB so the image arrives directly in the same turn without an extra `read_file`.
@@ -595,7 +595,7 @@ def batch(
 ) -> list[Any]:
     """Execute atomic desktop & 3D/game actions via FastDesktop Daemon v7.4. All steps are pre-validated before step 0.
 
-    app_guide() describes operator selection and available app tips. operator identifies the current caller for the HUD.
+    app_guide() returns desktop usage tips and available app guides. operator identifies the current caller for the HUD.
     SPEED RULE (v7.4): get the verified result in the SAME call instead of a separate ui_inspect turn:
     - inspect_after=true -> returns `after` = fresh text-only UIA tree of the foreground window (also on failure).
     - inspect_after={"diff_from":"ui-...","max_elements":60,"filter_text":"...","hwnd":123} -> returns only what changed

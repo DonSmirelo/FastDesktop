@@ -44,7 +44,7 @@ def operator_label(operator: object) -> str:
 
 SKILL_DIR = Path(__file__).resolve().parent / "skills" / "fast-desktop-screen"
 TOOL_HINT = (
-    "Use the current operator for a simple visible action and verify the result in the same call. "
+    "Act directly with the current model and verify the result in the same call. "
     "One operator controls the screen at a time. Use guide for show-me requests."
 )
 
