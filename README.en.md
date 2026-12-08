@@ -2,7 +2,23 @@
 
 [По-русски](README.md)
 
-Ask your chat to show you a control on your Windows desktop, or to use it and check what happened. FastDesktop is a local MCP plugin for clients that support stdio. The plugin itself requires no account or API key. Your chat client and model may have their own charges.
+**FastDesktop** is a local MCP plugin that connects any Model Context Protocol (stdio) chat client to your Windows desktop.
+
+It works in two modes: **guide you on the live screen** with click-through highlights and callouts, or **act on your desktop directly**—fast, verified, and without wasting turns on blind screenshots. FastDesktop itself needs no account, cloud backend, API key, or subscription; you bring your own MCP client and model.
+
+### Key capabilities
+
+- **Windows UI Automation first.** In standard Windows apps, browsers, and editors, FastDesktop inspects the live accessibility tree by control name and properties instead of guessing coordinates from images.
+- **Smart fallback for canvases, 3D tools, and games.** When an app does not expose UI controls (GPU/DirectX/OpenGL/canvas viewports), it automatically falls back to a marked screenshot with a coordinate grid, 1:1 region zoom, and local Windows OCR.
+- **Interactive on-screen guidance.** Teaching mode draws a click-through ring around the target control and a callout bubble with a pointer that dodges your cursor and follows the window.
+- **Atomic action batches with verification.** Combine typing, clicks, waits for window/UI state, `skip_if` guards, and post-action inspection in a single tool call.
+- **Background window access.** Where an application supports it, FastDesktop can capture or click an inactive window without stealing focus or moving your physical mouse.
+- **Reusable recipes.** Save a successful multi-step sequence under a name and replay it in seconds.
+- **Safety and local control.** Physical `Esc` pauses input immediately, password fields are redacted before any screenshot is returned, and the helper listens only on `127.0.0.1` with token + HMAC verification.
+
+### Architecture
+
+FastDesktop runs as a thin stdio MCP server (`server.py`) backed by a local Windows helper daemon (`daemon.py` on `127.0.0.1:17984`) handling UI Automation, input, overlays, window capture, and local Windows OCR (`ScreenText.exe`, source in `ScreenText.cs`). No administrator privileges are required.
 
 ## Learn on the actual screen
 
